@@ -830,9 +830,28 @@ updateAmmoHud();
 // ================================================================
 let lastTime = performance.now();
 
+// Opt-in diagnostic overlay (?perf): a rolling-average fps/frame-time reading straight from
+// whatever real browser/GPU is running it, for checking actual feel on real hardware rather than
+// relying on a software-rendered headless proxy, which measured very differently from real feel.
+let perfHud = null;
+let perfSamples = [];
+if (new URLSearchParams(location.search).has("perf")) {
+  perfHud = document.createElement("div");
+  perfHud.style.cssText = "position:fixed;top:4px;left:4px;z-index:99999;background:rgba(0,0,0,0.7);" +
+    "color:#0f0;font:12px monospace;padding:4px 6px;pointer-events:none;white-space:pre;";
+  document.body.appendChild(perfHud);
+}
+
 function tick(now) {
   const dt = Math.min((now - lastTime) / 1000, 0.1);
   lastTime = now;
+
+  if (perfHud) {
+    perfSamples.push(dt * 1000);
+    if (perfSamples.length > 60) perfSamples.shift();
+    const avgMs = perfSamples.reduce((a, b) => a + b, 0) / perfSamples.length;
+    perfHud.textContent = `fps: ${(1000 / avgMs).toFixed(0)}\nms:  ${avgMs.toFixed(1)}\ncalls: ${renderer.info.render.calls}\ntris:  ${renderer.info.render.triangles}`;
+  }
 
   // Local fallback in case the server's "ammo" completion message is lost
   // or delayed -- keeps the reload timer feeling responsive regardless.

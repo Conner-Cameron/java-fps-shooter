@@ -25,6 +25,7 @@
     {"c":[12,1.8,0],"s":[4,3.6,0.4],"color":"#d8d4c8","surface":"plaster"},
 
     {"c":[-9,3.45,-10],"s":[10,0.3,8],"color":"#c9c4b6","surface":"plaster"},
+    {"c":[-9,4.35,-10],"s":[2,1.5,2],"color":"#9a968c","surface":"concrete"},
 
     {"c":[0,0.6,-10],"s":[2.4,1.2,0.4],"color":"#9a968c","surface":"concrete"},
     {"c":[0,0.6,10],"s":[2.4,1.2,0.4],"color":"#9a968c","surface":"concrete"},

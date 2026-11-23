@@ -7,15 +7,32 @@ import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 // ================================================================
 // Renderer / scene / camera
 // ================================================================
-export const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setPixelRatio(window.devicePixelRatio);
+// antialias:false -- the composer below renders into its own multisampled offscreen target, so the
+// canvas's own default framebuffer never receives a raw (non-post-processed) draw; letting the
+// context itself allocate an MSAA backbuffer for that would just be extra resolve work on every
+// frame for a surface that only ever gets a flat textured quad blitted into it (EffectComposer's
+// final OutputPass).
+// Quality/diagnostic overrides via URL query params: ?perf shows a live fps/frame-time HUD (see
+// game.js), ?bloom re-enables bloom (off by default -- see below), ?noshadow turns off shadows,
+// ?dpr=N overrides the device-pixel-ratio cap. All default to the fast/shipped configuration.
+const __diag = new URLSearchParams(location.search);
+
+export const renderer = new THREE.WebGLRenderer({ antialias: false });
+// Capped at 1.5x: above that, fragment-bound cost (shadow sampling, bloom, 2K PBR texture lookups)
+// scales with pixel count (devicePixelRatio^2), so an uncapped 2x/3x DPR display was quietly
+// rendering 4x-9x the pixels for a sharpness gain that's hard to see in a fast-moving FPS. 1.5
+// keeps most of that sharpness on standard hi-DPI laptops while keeping the pixel count sane.
+renderer.setPixelRatio(__diag.has("dpr") ? Number(__diag.get("dpr")) : Math.min(window.devicePixelRatio, 1.5));
 renderer.setSize(window.innerWidth, window.innerHeight);
 // ACES gives highlights (the sun, muzzle flash, portal glow, bloom) a filmic roll-off instead of
 // clipping to flat white, and is what the bloom pass below expects to sit in front of.
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.enabled = !__diag.has("noshadow");
+// PCF (not PCFSoft): still a filtered, non-blocky shadow edge, but PCFSoft's extra-wide sample
+// kernel was one of the more expensive per-fragment costs in the stack -- see the mapSize cut below
+// for the other half of that saving.
+renderer.shadowMap.type = THREE.PCFShadowMap;
 document.body.appendChild(renderer.domElement);
 
 export const scene = new THREE.Scene();
@@ -35,7 +52,10 @@ sun.position.set(10, 20, 10);
 // Every map's ground is centered on the origin (see map.json / web/maps/*.json), so the default
 // shadow target (0,0,0) already covers it -- the frustum below just has to be wide enough to hold it.
 sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
+// 1024 (not 2048): a 4x reduction in shadow-depth-pass raster + sampling cost. At this arena's scale
+// (shadow camera covers a 70x70 area, see below) 1024 still reads as crisp; 2048 was spending a lot
+// of fill-rate on precision nothing in a fast-paced shooter needs to notice.
+sun.shadow.mapSize.set(1024, 1024);
 sun.shadow.camera.left = -35;
 sun.shadow.camera.right = 35;
 sun.shadow.camera.top = 35;
@@ -53,18 +73,30 @@ scene.add(sun);
 // multisampled so antialiasing survives going through post-processing, same as the renderer's own
 // built-in antialias would without it.
 // ================================================================
+// samples: 2 (not 4) -- halves the MSAA resolve cost on this target for an edge-smoothing
+// difference that's hard to notice once bloom is already softening those same edges.
 const renderTarget = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, {
-  samples: 4,
+  samples: 2,
   type: THREE.HalfFloatType
 });
 export const composer = new EffectComposer(renderer, renderTarget);
 composer.addPass(new RenderPass(scene, camera));
+// UnrealBloomPass builds its own internal mip chain regardless, but the *first* downsample is at
+// whatever resolution it's constructed with -- passing the full window size meant that first pass
+// (and its blur) ran at full (DPR-scaled) resolution for a soft, blurry effect that doesn't need it.
+// Halving it noticeably cuts bloom's cost with no visible loss (it's already a blur).
+const bloomRes = new THREE.Vector2(window.innerWidth / 2, window.innerHeight / 2);
 const bloomPass = new UnrealBloomPass(
-  new THREE.Vector2(window.innerWidth, window.innerHeight),
+  bloomRes,
   0.45, // strength -- only genuinely bright things (sky, flashes, glow, tracers) should bloom
   0.4,  // radius
   0.86  // threshold
 );
+// Off by default: on real (non-SwiftShader) hardware this was measured as the single biggest
+// fragment-bound cost in the whole stack -- a real device/browser A/B (?perf HUD, bloom on vs off)
+// showed roughly a 40% frame-time cut from disabling it alone, far more than shadows or the
+// pixel-ratio cap cost. ?bloom re-enables it for comparison.
+bloomPass.enabled = __diag.has("bloom");
 composer.addPass(bloomPass);
 composer.addPass(new OutputPass());
 
@@ -74,9 +106,10 @@ export function renderFrame() {
 }
 
 window.addEventListener("resize", () => {
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
   composer.setSize(window.innerWidth, window.innerHeight);
-  bloomPass.resolution.set(window.innerWidth, window.innerHeight);
+  bloomPass.resolution.set(window.innerWidth / 2, window.innerHeight / 2);
 });

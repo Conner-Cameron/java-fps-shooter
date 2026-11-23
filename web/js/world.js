@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { scene } from "./core.js";
 import { tiledClone } from "./textures.js";
 import { pbrMaterial, boxUVs, copyUv1, leafMaterial } from "./pbr.js";
@@ -45,18 +46,12 @@ function registerSolid(mesh, blocksBullets = true) {
 // regardless of which way it's tilted.
 export const rampColliders = [];
 
-function registerRamp(mesh, width, thickness, length) {
-  collidables.push(mesh);
-  bulletBlockers.push(mesh);
-  mesh.updateMatrixWorld(true);
-  rampColliders.push({
-    invMatrix: new THREE.Matrix4().copy(mesh.matrixWorld).invert(),
-    halfW: width / 2,
-    halfT: thickness / 2,
-    halfL: length / 2
-  });
-  return mesh;
-}
+// Scratch transform reused to compute each ramp segment's position+orientation matrix (see addRamp
+// below) without creating a real Object3D per segment -- ramps are merged into one mesh, but every
+// segment still needs its own baked transform for its chunk of that merged geometry, and
+// `rampColliders` still needs its own exact inverse matrix per segment for the oriented
+// stand/collision check in collision.js.
+const rampTransform = new THREE.Object3D();
 
 export function addBox(position, size, color, texture, tileSize) {
   const geo = new THREE.BoxGeometry(size[0], size[1], size[2]);
@@ -74,21 +69,30 @@ export function addBox(position, size, color, texture, tileSize) {
   return mesh;
 }
 
-// A map box dressed with a photo PBR set: towers read as brushed concrete, the multi-floor building as
-// plaster (its `tile` field sets the panel size), and walls/cover/floors as concrete.
-function addPbrBox(b) {
+// A map box can name its surface outright ("concrete", "plaster", "brushed"); otherwise the role picks it.
+function pbrSurfaceSet(b) {
+  return b.surface || (b.climb ? "brushed" : b.tile ? "plaster" : "concrete");
+}
+
+// The map color is a flat tint on the photo. Pulled 40% toward white so the darkest trim (#2b2b2e)
+// reads as dark concrete instead of black: the photo should carry the surface, not the tint.
+function pbrTint(b) {
+  return new THREE.Color(parseInt(b.color.slice(1), 16)).lerp(new THREE.Color(0xffffff), 0.4);
+}
+
+// Builds just the geometry for a map box dressed with a photo PBR set (towers read as brushed
+// concrete, the multi-floor building as plaster, walls/cover/floors as concrete), already baked to
+// its final world position so many of these can be merged into one BufferGeometry/draw call --
+// see the "PBR box batching" block in buildWorld() below for why that matters here: a map built
+// from dozens of individually-authored boxes used to mean dozens of separate draw calls (and, with
+// shadows on, a second depth-pass draw call each) for geometry that's otherwise static for the
+// whole match.
+function pbrBoxGeometry(b) {
   const [sx, sy, sz] = b.s;
-  // The map color is a flat tint on the photo. Pulled 40% toward white so the darkest trim (#2b2b2e)
-  // reads as dark concrete instead of black: the photo should carry the surface, not the tint.
-  const tint = new THREE.Color(parseInt(b.color.slice(1), 16)).lerp(new THREE.Color(0xffffff), 0.4);
-  // A map box can name its surface outright ("concrete", "plaster", "brushed"); otherwise the role picks it.
-  const set = b.surface || (b.climb ? "brushed" : b.tile ? "plaster" : "concrete");
   const t = Math.max(b.tile || 2.5, 0.01);
-  const mat = pbrMaterial(set, tint, 1, 1);
-  const mesh = new THREE.Mesh(boxUVs(new THREE.BoxGeometry(sx, sy, sz), sx, sy, sz, t), mat);
-  mesh.position.set(b.c[0], b.c[1], b.c[2]);
-  worldRoot.add(mesh);
-  return mesh;
+  const geo = boxUVs(new THREE.BoxGeometry(sx, sy, sz), sx, sy, sz, t);
+  geo.translate(b.c[0], b.c[1], b.c[2]);
+  return geo;
 }
 
 // ================================================================
@@ -270,27 +274,35 @@ function addPortal(p) {
 
 // General start/end ramp builder: position it at the segment's midpoint
 // and orient it with lookAt so the math works for any direction/slope
-// without hand-computing rotation angles.
-function addRamp(start, end, width, thickness) {
+// without hand-computing rotation angles. Appends this segment's (already
+// world-positioned) geometry to `outGeometries` instead of building its own mesh -- see the
+// "ramp batching" comment in buildWorld() for why -- and still registers its own exact
+// rampColliders entry, same as before.
+function addRamp(start, end, width, thickness, outGeometries) {
   const startV = new THREE.Vector3(...start);
   const endV = new THREE.Vector3(...end);
   const length = Math.max(startV.distanceTo(endV), 0.01);
   const mid = new THREE.Vector3().addVectors(startV, endV).multiplyScalar(0.5);
-  const mat = pbrMaterial("concrete", 0xb4b1a8, 1, 1);
-  const mesh = new THREE.Mesh(boxUVs(new THREE.BoxGeometry(width, thickness, length), width, thickness, length, 2.5), mat);
-  mesh.position.copy(mid);
-  mesh.lookAt(startV);
-  worldRoot.add(mesh);
-  // Deliberately NOT registerSolid(): an inclined mesh's axis-aligned Box3
+  rampTransform.position.copy(mid);
+  rampTransform.lookAt(startV);
+  rampTransform.updateMatrixWorld(true); // never parented/added to the scene, so this just resolves matrixWorld = matrix
+  // Deliberately NOT registerSolid()/solidBoxes: an inclined shape's axis-aligned Box3
   // has to span its full rise (loose bounding box around a rotated
   // shape), which would block the player from walking along the ramp at
-  // almost any point on it. registerRamp() instead checks collision in
+  // almost any point on it. rampColliders instead checks collision in
   // the ramp's own local (unrotated) frame, so it can tell "standing on
   // this ramp's surface" apart from "a different ramp/level happens to
   // pass through this same space at head height" -- which a simple
   // world-axis box couldn't distinguish at all.
-  registerRamp(mesh, width, thickness, length);
-  return mesh;
+  rampColliders.push({
+    invMatrix: new THREE.Matrix4().copy(rampTransform.matrixWorld).invert(),
+    halfW: width / 2,
+    halfT: thickness / 2,
+    halfL: length / 2
+  });
+  const geo = boxUVs(new THREE.BoxGeometry(width, thickness, length), width, thickness, length, 2.5);
+  geo.applyMatrix4(rampTransform.matrixWorld);
+  outGeometries.push(geo);
 }
 
 export function buildWorld(MAP) {
@@ -300,6 +312,18 @@ export function buildWorld(MAP) {
   // movement validation, so walls/building/ramps/trees/rocks only ever
   // need to be defined once. Boxes: c = center, s = size; `glass` panes
   // and anything with bullets:false are walk-solid but don't stop gunfire.
+  //
+  // PBR box batching: a map's walls/floors/cover are dozens of individually-authored boxes, but
+  // addPbrBox's material only ever varies by (surface set, tint, whether it blocks bullets) --
+  // UV tiling is baked per-vertex via boxUVs() below, not via the material's repeat, so boxes with
+  // different `tile` values can still safely share one mesh. Grouping by that key and merging into
+  // one BufferGeometry/draw call per group (instead of one per box -- each of which was also a
+  // second draw call in the shadow depth pass) is a big cut in draw calls on a map like the
+  // climbable tower or the multi-floor building, which are each dozens of boxes. Each box's own
+  // Box3 still goes into `solidBoxes` individually below, so walk/ceiling collision per-box is
+  // completely unaffected -- only the visual mesh (and its one shared entry in
+  // `collidables`/`bulletBlockers`, needed for raycasting) is batched.
+  const pbrGroups = new Map();
   MAP.boxes.forEach((b) => {
     if (b.kind === "ground") {
       addGround(b);
@@ -312,7 +336,20 @@ export function buildWorld(MAP) {
       worldRoot.add(glass);
       registerSolid(glass, b.bullets !== false);
     } else {
-      registerSolid(addPbrBox(b), b.bullets !== false);
+      const blocksBullets = b.bullets !== false;
+      const set = pbrSurfaceSet(b);
+      const tint = pbrTint(b);
+      const key = set + "|" + tint.getHexString() + "|" + blocksBullets;
+      let group = pbrGroups.get(key);
+      if (!group) {
+        group = { set, tint, blocksBullets, geometries: [] };
+        pbrGroups.set(key, group);
+      }
+      group.geometries.push(pbrBoxGeometry(b));
+      solidBoxes.push(new THREE.Box3(
+        new THREE.Vector3(b.c[0] - b.s[0] / 2, b.c[1] - b.s[1] / 2, b.c[2] - b.s[2] / 2),
+        new THREE.Vector3(b.c[0] + b.s[0] / 2, b.c[1] + b.s[1] / 2, b.c[2] + b.s[2] / 2)
+      ));
     }
     if (b.climb) {
       climbables.push({
@@ -323,9 +360,29 @@ export function buildWorld(MAP) {
       });
     }
   });
+  for (const group of pbrGroups.values()) {
+    const mesh = new THREE.Mesh(mergeGeometries(group.geometries, false), pbrMaterial(group.set, group.tint, 1, 1));
+    worldRoot.add(mesh);
+    collidables.push(mesh);
+    if (group.blocksBullets) bulletBlockers.push(mesh);
+  }
+
   MAP.trees.forEach(([x, z]) => addTree(x, z));
   MAP.rocks.forEach(([x, z, s]) => addRock(x, z, s));
-  MAP.ramps.forEach((r) => addRamp(r.a, r.b, r.w, r.t));
+
+  // Ramp batching: one spiral staircase can be 50+ short segments (see map.json) -- merged into a
+  // single mesh for the same reason as the PBR boxes above. `rampColliders` (what
+  // collidesWithRamps()/findGroundY() in collision.js actually check against) still gets one exact
+  // entry per segment via addRamp(); only the visual mesh is batched here.
+  const rampGeometries = [];
+  MAP.ramps.forEach((r) => addRamp(r.a, r.b, r.w, r.t, rampGeometries));
+  if (rampGeometries.length) {
+    const rampMesh = new THREE.Mesh(mergeGeometries(rampGeometries, false), pbrMaterial("concrete", 0xb4b1a8, 1, 1));
+    worldRoot.add(rampMesh);
+    collidables.push(rampMesh);
+    bulletBlockers.push(rampMesh);
+  }
+
   (MAP.portals || []).forEach((p) => addPortal(p));
 
   // Shadows: everything opaque casts and receives; transparent things (window glass, the portal
