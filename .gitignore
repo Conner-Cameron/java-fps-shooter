@@ -17,6 +17,9 @@ out/
 .DS_Store
 Thumbs.db
 
+# Claude Code agent worktrees
+.claude/
+
 # scripted self-test output
 selftest-output/
 

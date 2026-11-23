@@ -30,7 +30,19 @@ public final class World {
     public static final float PLAYER_HEIGHT = 1.8f;
     public static final float EYE_HEIGHT = 1.7f;
     private static final float STAND_CLEARANCE = 0.05f;
-    private static final float RAMP_STAND_CLEARANCE = 0.08f;
+    // Generous on purpose: a consecutive pair of spiral-staircase ramp segments only share their
+    // exact centerline joint point, so away from the centerline (hugging either edge) each
+    // segment's own true top surface can sit up to ~0.3 off from its neighbor's at the seam (the
+    // segments turn a few degrees relative to each other; see Ramp.rayDistance's lenPad doc). This
+    // threshold has to clear that seam mismatch so a correctly-standing player isn't vetoed by the
+    // adjacent segment, while staying nowhere near the ~3.4 vertical gap between one full loop of
+    // the spiral and the next, which is what this check still must tell apart.
+    private static final float RAMP_STAND_CLEARANCE = 0.35f;
+    // How far past a ramp segment's own nominal half-length the ground probe (only) looks for its
+    // surface -- closes the real seam gap described above from the other side (falling through
+    // instead of being wrongly blocked). Doesn't change the segment's visible size or its
+    // horizontal walkable footprint beyond what RAMP_STAND_CLEARANCE/PLAYER_RADIUS already cover.
+    private static final float RAMP_SEAM_PAD = 0.3f;
     private static final float GROUND_PROBE_UP = 0.4f;
     private static final float GROUND_SNAP_MARGIN = 0.1f;
     private static final float PORTAL_VERT_TOLERANCE = 1.2f;
@@ -303,7 +315,7 @@ public final class World {
             if (t >= 0 && t <= far && t < best) best = t;
         }
         for (Ramp r : ramps) {
-            float t = r.rayDistance(o, d, false);
+            float t = r.rayDistance(o, d, false, RAMP_SEAM_PAD);
             if (t >= 0 && t <= far && t < best) best = t;
         }
         return best == Float.MAX_VALUE ? Float.NaN : o[1] - best;
@@ -348,6 +360,7 @@ public final class World {
             if (maxX < s.min[0] || minX > s.max[0]) continue;
             if (headY < s.min[1] || minY > s.max[1]) continue;
             if (maxZ < s.min[2] || minZ > s.max[2]) continue;
+            if (standingOnRamp(x, feetY, z)) continue;
             return s;
         }
         return null;
@@ -361,9 +374,30 @@ public final class World {
             if (maxX < s.min[0] || minX > s.max[0]) continue;
             if (headY < s.min[1] || minY > s.max[1]) continue;
             if (maxZ < s.min[2] || minZ > s.max[2]) continue;
+            // A ramp built against the side of a solid block (the warehouse's bunker ramp) shares
+            // that block's footprint by design -- the block is what the ramp climbs up the face of.
+            // Standing on (or above) the ramp's own surface here always wins over the block's full-
+            // height solid, or the ramp would be permanently walled off at its own base.
+            if (standingOnRamp(x, feetY, z)) continue;
             return true;
         }
         return collidesWithRamps(x, feetY, headY, z);
+    }
+
+    /** True if (x,z) is within some ramp's own (padded) footprint and feetY is at/above that ramp's
+     * own top surface there -- the same "standing on it" condition {@link #collidesWithRamps} uses
+     * to not block. See the comment in {@link #collidesAt} for why this lets a ramp take precedence
+     * over a solid block it's built into. */
+    private boolean standingOnRamp(float x, float feetY, float z) {
+        Vector3f feet = new Vector3f();
+        for (Ramp r : ramps) {
+            feet.set(x, feetY, z);
+            r.inverse.transformPosition(feet);
+            if (Math.abs(feet.x) > r.halfW + PLAYER_RADIUS) continue;
+            if (Math.abs(feet.z) > r.halfL + PLAYER_RADIUS + RAMP_SEAM_PAD) continue;
+            if (feet.y >= r.halfT - RAMP_STAND_CLEARANCE) return true;
+        }
+        return false;
     }
 
     /**
@@ -378,7 +412,7 @@ public final class World {
             feet.set(x, feetY, z);
             r.inverse.transformPosition(feet);
             if (Math.abs(feet.x) > r.halfW + PLAYER_RADIUS) continue;
-            if (Math.abs(feet.z) > r.halfL + PLAYER_RADIUS) continue;
+            if (Math.abs(feet.z) > r.halfL + PLAYER_RADIUS + RAMP_SEAM_PAD) continue;
             if (feet.y >= r.halfT - RAMP_STAND_CLEARANCE) continue;
 
             head.set(x, headY, z);

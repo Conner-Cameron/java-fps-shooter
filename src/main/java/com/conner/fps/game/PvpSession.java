@@ -26,6 +26,15 @@ public final class PvpSession {
         public String name;
         public int kills;
         public boolean alive = true;
+        // Locomotion animation (see EnemyModel.render and interpolate() below): a smoothed
+        // horizontal speed estimate and yaw turn rate (derived from how fast the eased position/yaw
+        // above are actually moving, since the server only reports position, not velocity), and an
+        // accumulating walk-cycle phase that advances with distance covered so stride rate matches
+        // how fast the avatar is actually moving rather than just ticking at a fixed cadence.
+        public float animSpeed;
+        public float turnRate;
+        public float walkPhase;
+        final Vector3f lastPosition = new Vector3f(position);
     }
 
     public interface Hooks {
@@ -238,6 +247,13 @@ public final class PvpSession {
         }
     }
 
+    // How many radians of walk-cycle phase one meter of covered ground advances -- tuned so a
+    // normal walk reads as a walk and a full sprint reads as a run, not a frantic blur or a slide.
+    private static final float STRIDE_RATE = 2.3f;
+    // Smoothing time constant (seconds) for the speed/turn-rate estimates below: short enough to
+    // feel responsive, long enough that one noisy network update doesn't make the limbs twitch.
+    private static final float ANIM_SMOOTHING = 0.12f;
+
     /** Eases remote avatars toward their last reported spot (frame-rate independent version of the web client's lerp). */
     public void interpolate(float dt) {
         float t = 1f - (float) Math.pow(0.75, dt * 60.0);
@@ -246,6 +262,17 @@ public final class PvpSession {
             float diff = ((r.targetYaw - r.yaw + (float) Math.PI) % (float) (Math.PI * 2)) - (float) Math.PI;
             if (diff < -Math.PI) diff += (float) (Math.PI * 2);
             r.yaw += diff * t;
+
+            if (dt > 1e-4f) {
+                float dx = r.position.x - r.lastPosition.x, dz = r.position.z - r.lastPosition.z;
+                float instSpeed = (float) Math.hypot(dx, dz) / dt;
+                float instTurnRate = diff * t / dt;
+                float st = 1f - (float) Math.exp(-dt / ANIM_SMOOTHING);
+                r.animSpeed += (instSpeed - r.animSpeed) * st;
+                r.turnRate += (instTurnRate - r.turnRate) * st;
+            }
+            r.lastPosition.set(r.position);
+            r.walkPhase += r.animSpeed * dt * STRIDE_RATE;
         }
     }
 

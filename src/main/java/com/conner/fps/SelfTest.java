@@ -6,6 +6,7 @@ import com.conner.fps.engine.Screenshot;
 import com.conner.fps.game.Menus;
 import com.conner.fps.game.Practice;
 import com.conner.fps.net.GameClient;
+import com.conner.fps.world.World;
 import org.joml.Vector3f;
 
 import java.io.File;
@@ -207,7 +208,163 @@ public final class SelfTest implements Game.ScriptHook {
         outDir.mkdirs();
         if (scenario.equals("pvp")) buildPvp();
         else if (scenario.equals("climb")) buildClimb();
+        else if (scenario.equals("ramps")) buildRamps();
         else buildTraining();
+    }
+
+    /**
+     * Reproduces the reported "stuck on stairs/ramps" bug: walks every ramp in the game end to end
+     * -- the arena's spiral staircase (steering each frame to follow its curve, the way a real
+     * player looks where they're walking, biased toward the outside of the turn where the seam
+     * between consecutive ramp segments used to leave a real gap -- see World.findGroundY's
+     * RAMP_SEAM_PAD), once at a normal frame rate and once with every frame artificially slowed to
+     * force dt up near Game.run()'s 0.1s cap (see MAX_SUBSTEP_DISTANCE's sub-stepping), then the
+     * warehouse mezzanine ramp and the office balcony ramp (straight, no seams, but never
+     * playtested before this) -- and asserts each one is walked without a stall (no height progress
+     * for a couple of seconds) and reaches its top within a generous timeout.
+     */
+    private void buildRamps() {
+        Game g0 = null;
+        menuFlowToLoadout(g0, "training");
+        pickCard(g0, 1, Menus.Screen.TRAINING_SETUP);
+        wait(2);
+        click(g0, 640, 391);
+        wait(3);
+        verify("training starts for the ramp check", () -> gameState().equals("PLAYING"), null);
+        wait(10);
+
+        // ---- Arena spiral staircase: climb all 4 loops (feet y 0 -> 13.6), steering every frame to
+        // face the curve's own tangent direction (matching the ramps' winding in map.json), offset
+        // 0.8m outward from the nominal 3.5m centerline radius -- near the ramp's own edge, which is
+        // exactly where the old per-segment seam gap/overlap was worst.
+        final float cx = 24f, cz = 1.5f, baseRadius = 3.5f, radialOffset = 0.8f;
+        act(() -> {
+            float theta0 = (float) (-Math.PI / 2);
+            float r = baseRadius + radialOffset;
+            float x = cx + r * (float) Math.cos(theta0);
+            float z = cz + r * (float) Math.sin(theta0);
+            game().player().teleport(x, 0.2f + World.EYE_HEIGHT, z);
+        });
+        wait(3);
+        walkSpiralToHeight(cx, cz, baseRadius + radialOffset, 13.0f, 0,
+                "walked the arena's full spiral staircase to the top without getting stuck");
+        shot("ramps_01_spiral_top");
+
+        // ---- Same spiral climb again, but with every frame artificially slowed (simulating a much
+        // heavier render load / a low frame rate) so dt sits up near Game.run()'s 0.1s cap for the
+        // whole climb -- a sprinting player's per-frame travel at that dt approaches one spiral
+        // segment's own length (they're only ~1.1-1.2m each), which is exactly the large-single-step
+        // case MAX_SUBSTEP_DISTANCE's sub-stepping (Player.java/game.js) exists to keep safe.
+        act(() -> {
+            float theta0 = (float) (-Math.PI / 2);
+            float r = baseRadius + radialOffset;
+            float x = cx + r * (float) Math.cos(theta0);
+            float z = cz + r * (float) Math.sin(theta0);
+            game().player().teleport(x, 0.2f + World.EYE_HEIGHT, z);
+        });
+        wait(3);
+        walkSpiralToHeight(cx, cz, baseRadius + radialOffset, 13.0f, 95,
+                "walked the arena's full spiral staircase to the top under a simulated low frame rate (large dt)");
+        shot("ramps_04_spiral_top_slow_frames");
+
+        // ---- Warehouse: straight ramp up the outside of the bunker block to its rooftop mezzanine
+        // (feet y 0 -> 2.8). Never playtested before this.
+        act(() -> game().useMapForTest("warehouse"));
+        wait(3);
+        act(() -> game().player().teleport(3.3f, 0.2f + World.EYE_HEIGHT, -8f));
+        act(() -> { game().player().yaw = 0f; game().player().pitch = 0f; });
+        wait(2);
+        walkStraightToHeight(2.6f, "walked the warehouse mezzanine ramp to the top without getting stuck");
+        shot("ramps_02_warehouse_top");
+
+        // ---- Office: straight ramp through the doorway at x=-4 up onto the balcony (feet y 0 -> 3.6).
+        // Never playtested before this.
+        act(() -> game().useMapForTest("office"));
+        wait(3);
+        act(() -> game().player().teleport(2.6f, 0.2f + World.EYE_HEIGHT, -7f));
+        act(() -> { game().player().yaw = (float) Math.PI; game().player().pitch = 0f; });
+        wait(2);
+        walkStraightToHeight(3.3f, "walked the office balcony ramp through the doorway to the top without getting stuck");
+        shot("ramps_03_office_top");
+    }
+
+    // How far ahead (in angle around the spiral's own center) the steering below aims, rather than
+    // just following the instantaneous tangent: a pure-pursuit-style "aim at a point further along
+    // the intended circle" naturally self-corrects any radial drift (e.g. the small, compounding
+    // imprecision of a long, scripted multi-loop climb) back toward that circle every frame, the
+    // way a real player glancing at where they're walking corrects course -- a pure tangent has no
+    // such feedback and can drift further out than intended over hundreds of frames, which is a
+    // steering-quality problem in this test script, not a game-collision one.
+    private static final float SPIRAL_LOOKAHEAD_RAD = 0.25f;
+
+    /** Holds forward (+ sprint) while steering yaw toward a lookahead point on the circle of the
+     * given {@code radius} around (cx,cz) (see SPIRAL_LOOKAHEAD_RAD), until feet height clears
+     * {@code targetFeetY} or progress stalls for 2.5s -- whichever comes first. {@code
+     * sleepMsPerFrame}, when > 0, blocks the frame for that long before reading/acting this step
+     * (see the slow-frame-rate stress pass above) to force a large per-frame dt. */
+    private void walkSpiralToHeight(float cx, float cz, float radius, float targetFeetY, int sleepMsPerFrame, String name) {
+        steps.add(new Step() {
+            double lastProgressAt = -1;
+            float bestY = -1000;
+
+            @Override
+            public boolean run(Game g) {
+                if (sleepMsPerFrame > 0) {
+                    try { Thread.sleep(sleepMsPerFrame); } catch (InterruptedException ignored) { }
+                }
+                Vector3f p = g.player().position;
+                float theta = (float) Math.atan2(p.z - cz, p.x - cx);
+                float targetTheta = theta + SPIRAL_LOOKAHEAD_RAD;
+                float targetX = cx + radius * (float) Math.cos(targetTheta);
+                float targetZ = cz + radius * (float) Math.sin(targetTheta);
+                g.player().yaw = (float) Math.atan2(targetZ - p.z, targetX - p.x);
+                g.player().pitch = 0f;
+                key(GLFW_KEY_W, true);
+                key(GLFW_KEY_LEFT_SHIFT, true);
+                if (lastProgressAt < 0) lastProgressAt = g.now();
+                float feetY = p.y - World.EYE_HEIGHT;
+                if (feetY > bestY + 0.01f) { bestY = feetY; lastProgressAt = g.now(); }
+                boolean reached = feetY >= targetFeetY;
+                boolean stalled = g.now() - lastProgressAt > 2.5;
+                if (reached || stalled) {
+                    key(GLFW_KEY_W, false);
+                    key(GLFW_KEY_LEFT_SHIFT, false);
+                    float actualRadius = (float) Math.hypot(p.x - cx, p.z - cz);
+                    check(name, reached, "feet y " + feetY + " (best " + bestY + ") pos " + p
+                            + " radius " + actualRadius + (stalled ? " -- stalled" : ""));
+                    return true;
+                }
+                return false;
+            }
+        });
+    }
+
+    /** Holds forward (+ sprint) in a straight line (no steering needed), until feet height clears
+     * {@code targetFeetY} or progress stalls for 2.5s -- whichever comes first. */
+    private void walkStraightToHeight(float targetFeetY, String name) {
+        steps.add(new Step() {
+            double lastProgressAt = -1;
+            float bestY = -1000;
+
+            @Override
+            public boolean run(Game g) {
+                key(GLFW_KEY_W, true);
+                key(GLFW_KEY_LEFT_SHIFT, true);
+                Vector3f p = g.player().position;
+                if (lastProgressAt < 0) lastProgressAt = g.now();
+                float feetY = p.y - World.EYE_HEIGHT;
+                if (feetY > bestY + 0.01f) { bestY = feetY; lastProgressAt = g.now(); }
+                boolean reached = feetY >= targetFeetY;
+                boolean stalled = g.now() - lastProgressAt > 2.5;
+                if (reached || stalled) {
+                    key(GLFW_KEY_W, false);
+                    key(GLFW_KEY_LEFT_SHIFT, false);
+                    check(name, reached, "feet y " + feetY + " (best " + bestY + ") pos " + p + (stalled ? " -- stalled" : ""));
+                    return true;
+                }
+                return false;
+            }
+        });
     }
 
     /**

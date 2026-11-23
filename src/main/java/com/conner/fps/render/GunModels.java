@@ -37,6 +37,7 @@ public final class GunModels {
     private static final float[] AR_ACCENT_TINT = {0.55f, 0.55f, 0.55f};
 
     public static final float RECOIL_DURATION = 0.18f;
+    private static final float RELOAD_ANIM_DURATION = 0.5f; // dip-and-return window; a longer reload just holds at rest after
     private static final float FLASH_DURATION = 0.05f;
     private static final float[] BASE_POS = {0.32f, -0.32f, -0.6f};
     private static final float[] ADS_POS = {0f, -0.16f, -0.45f}; // x = 0 centers the sight on the aim line
@@ -84,11 +85,22 @@ public final class GunModels {
     private final Texture[] accent = new Texture[PARTS.length];
     private final float[][] metalTint = new float[PARTS.length][];
     private final float[][] accentTint = new float[PARTS.length][];
+    // Normal + ARM maps for the rifle (1) and SMG (3) box models only -- see renderModel()'s
+    // drawBoxPbr(), which routes those two through the surface (PBR) shader instead of the old
+    // flat one. Null for every other weapon index (pistol/sniper use the glTF/pbr_fragment.glsl
+    // path; the knife keeps the plain flat metal/accent rendering).
+    private final Texture[] normalMap = new Texture[PARTS.length];
+    private final Texture[] armMap = new Texture[PARTS.length];
     private final Texture flashTexture;
     private final Matrix3f normalScratch = new Matrix3f();
 
     // Animation state
     private float idleTime, walkTime, movingFactor, sprintFactor, recoilTimer;
+    private float kickYaw; // small per-shot random horizontal kick, decays together with the recoil itself
+    private float reloadAnimT;
+    private boolean wasReloading;
+    private boolean reloading;
+    private final java.util.Random animRandom = new java.util.Random();
 
     /** glTF replacement for a weapon (from assets/manifest.json), plus its placement. */
     private static final class GlbWeapon {
@@ -101,11 +113,13 @@ public final class GunModels {
     }
 
     private final Shader pbr;
+    private final Shader surface;
     private final Texture whiteTexture;
     private final GlbWeapon[] glb = new GlbWeapon[PARTS.length];
 
-    public GunModels(WorldTextures worlds, Shader pbrShader) {
+    public GunModels(WorldTextures worlds, Shader pbrShader, Shader surfaceShader) {
         this.pbr = pbrShader;
+        this.surface = surfaceShader;
         this.whiteTexture = worlds.white;
         loadManifest();
         flashTexture = worlds.white;
@@ -118,15 +132,23 @@ public final class GunModels {
         accent[1] = worlds.arSkin;
         metalTint[1] = SKIN_TINT;
         accentTint[1] = AR_ACCENT_TINT;
+        normalMap[1] = worlds.arSkinNormal;
+        armMap[1] = worlds.arSkinArm;
         skin(2, sniperSheet, new int[]{640, 75, 220, 220}, new int[]{100, 400, 220, 220}, worlds);
         metal[3] = worlds.smgSkin;
         accent[3] = worlds.smgSkin;
         metalTint[3] = SKIN_TINT;
         accentTint[3] = SMG_ACCENT_TINT;
+        normalMap[3] = worlds.smgSkinNormal;
+        armMap[3] = worlds.smgSkinArm;
         metal[4] = worlds.metal;
         accent[4] = worlds.metal;
         metalTint[4] = PLAIN_METAL;
         accentTint[4] = PLAIN_ACCENT;
+        // Knife: same PBR metal skin as the player/enemy armor (see WorldTextures.paintMetalColor);
+        // normalMap[4]/armMap[4] being non-null routes it through drawBoxPbr() below automatically.
+        normalMap[4] = worlds.metalNormal;
+        armMap[4] = worlds.metalArm;
     }
 
     private void plainSkin(int idx, float[] metalTone, float[] accentTone, WorldTextures worlds) {
@@ -169,17 +191,25 @@ public final class GunModels {
 
     // ------------------------------------------------------------------ animation
 
-    public void update(float dt, boolean moving, boolean sprinting) {
+    public void update(float dt, boolean moving, boolean sprinting, boolean reloading) {
         idleTime += dt;
         movingFactor += ((moving ? 1f : 0f) - movingFactor) * Math.min(1f, dt * 8f);
         sprintFactor += ((sprinting && moving ? 1f : 0f) - sprintFactor) * Math.min(1f, dt * 8f);
         // Sprinting quickens the cadence on top of the normal walk pace.
         if (moving) walkTime += dt * (9f + sprintFactor * 5f);
         if (recoilTimer > 0f) recoilTimer = Math.max(0f, recoilTimer - dt);
+
+        // The dip plays once at the start of a reload and holds at rest afterward, regardless of how
+        // long the reload itself actually takes (a 2.2s sniper reload shouldn't mean 2.2s of motion).
+        if (reloading && !wasReloading) reloadAnimT = 0f;
+        wasReloading = reloading;
+        this.reloading = reloading;
+        if (reloading) reloadAnimT += dt;
     }
 
     public void triggerFire() {
         recoilTimer = RECOIL_DURATION;
+        kickYaw = (animRandom.nextFloat() * 2f - 1f) * (float) Math.toRadians(1.2);
     }
 
     /** Draws the equipped weapon as a screen-anchored view-model (the caller sets identity view + cleared depth). */
@@ -194,14 +224,20 @@ public final class GunModels {
         float walkBobY = (float) Math.abs(Math.sin(walkTime)) * bobAmpY * movingFactor * steady;
         float sprintTiltZ = (float) (Math.sin(walkTime) * Math.toRadians(3) * sprintFactor * movingFactor * steady);
         float recoilT = recoilTimer / RECOIL_DURATION;
+        // Smoothstep instead of the raw linear timer: the kick still snaps out instantly (recoilT jumps to
+        // 1 the instant you fire), but the return now eases in and out instead of sliding back at a flat
+        // rate -- reads as the gun settling, not a wind-up toy running down.
+        float kick = recoilT * recoilT * (3f - 2f * recoilT);
+        float reloadPhase = reloading ? Math.min(1f, reloadAnimT / RELOAD_ANIM_DURATION) : 0f;
+        float reloadDip = (float) Math.sin(reloadPhase * Math.PI); // 0 -> 1 -> 0 across the window
 
         float x = BASE_POS[0] + (ADS_POS[0] - BASE_POS[0]) * adsBlend + idleSwayX + walkBobX;
-        float y = BASE_POS[1] + (ADS_POS[1] - BASE_POS[1]) * adsBlend + idleSwayY + walkBobY;
-        float z = BASE_POS[2] + (ADS_POS[2] - BASE_POS[2]) * adsBlend + recoilT * 0.12f;
+        float y = BASE_POS[1] + (ADS_POS[1] - BASE_POS[1]) * adsBlend + idleSwayY + walkBobY - reloadDip * 0.16f;
+        float z = BASE_POS[2] + (ADS_POS[2] - BASE_POS[2]) * adsBlend + kick * 0.12f;
 
         Matrix4f base = new Matrix4f().translate(x, y, z)
-                .rotateY((float) Math.toRadians(8.0) * steady)
-                .rotateX(-(float) Math.toRadians(recoilT * 10f))
+                .rotateY((float) Math.toRadians(8.0) * steady + kickYaw * kick)
+                .rotateX(-(float) Math.toRadians(kick * 10f) + (float) Math.toRadians(reloadDip * 14f))
                 .rotateZ(sprintTiltZ);
         boolean flash = recoilTimer > RECOIL_DURATION - FLASH_DURATION;
         renderModel(shader, cube, weaponIdx, base, flash);
@@ -277,17 +313,44 @@ public final class GunModels {
             }
             return;
         }
-        shader.setVec2("uvScale", 1f, 1f);
+        if (normalMap[weaponIdx] != null) {
+            // Rifle/SMG: route through the surface (PBR) shader for their normal+ARM maps, then
+            // hand GL state back to the caller's shader -- same pattern as drawGlb() below.
+            drawBoxPbr(cube, weaponIdx, base);
+            shader.use();
+        } else {
+            shader.setVec2("uvScale", 1f, 1f);
+            for (float[] p : PARTS[weaponIdx]) {
+                boolean acc = p[6] == 1f;
+                (acc ? accent : metal)[weaponIdx].bind(0);
+                float[] tint = acc ? accentTint[weaponIdx] : metalTint[weaponIdx];
+                draw(shader, cube, base, p[0], p[1], p[2], p[3], p[4], p[5], tint[0], tint[1], tint[2], p.length > 7 ? p[7] : 0f);
+            }
+        }
+        if (flash && weaponIdx != Weapons.KNIFE_INDEX) {
+            flashTexture.bind(0);
+            shader.setVec2("uvScale", 1f, 1f);
+            float[] m = MUZZLE[weaponIdx];
+            draw(shader, cube, base, m[0], m[1], m[2], 0.16f, 0.16f, 0.16f, 3.2f, 2.6f, 0.6f);
+        }
+    }
+
+    /**
+     * Draws the rifle/SMG box parts through the surface (PBR) shader, binding maps the way
+     * Surface.bind() does for terrain (color 0, normal 1, ARM 2, opacity 3 -- white, no cutout).
+     */
+    private void drawBoxPbr(CubeMesh cube, int weaponIdx, Matrix4f base) {
+        surface.use();
+        surface.setVec2("uvScale", 1f, 1f);
+        surface.setFloat("cutout", 0f);
+        normalMap[weaponIdx].bind(1);
+        armMap[weaponIdx].bind(2);
+        whiteTexture.bind(3);
         for (float[] p : PARTS[weaponIdx]) {
             boolean acc = p[6] == 1f;
             (acc ? accent : metal)[weaponIdx].bind(0);
             float[] tint = acc ? accentTint[weaponIdx] : metalTint[weaponIdx];
-            draw(shader, cube, base, p[0], p[1], p[2], p[3], p[4], p[5], tint[0], tint[1], tint[2], p.length > 7 ? p[7] : 0f);
-        }
-        if (flash && weaponIdx != Weapons.KNIFE_INDEX) {
-            flashTexture.bind(0);
-            float[] m = MUZZLE[weaponIdx];
-            draw(shader, cube, base, m[0], m[1], m[2], 0.16f, 0.16f, 0.16f, 3.2f, 2.6f, 0.6f);
+            draw(surface, cube, base, p[0], p[1], p[2], p[3], p[4], p[5], tint[0], tint[1], tint[2], p.length > 7 ? p[7] : 0f);
         }
     }
 

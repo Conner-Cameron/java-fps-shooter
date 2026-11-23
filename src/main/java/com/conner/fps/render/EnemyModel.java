@@ -9,60 +9,112 @@ import org.joml.Vector3f;
  * Draws a blocky humanoid "generic enemy" -- boots, legs, torso, shoulder
  * plates, arms, hands, and a head -- built entirely from the same unit
  * CubeMesh used for everything else in the scene, now lit and textured
- * instead of flat-colored. Arm swing / body sway / head glance are layered
- * on top of the target's own bob/wander (see
- * {@link com.conner.fps.world.Target}) so it reads as alive rather than a
- * static prop, without needing an actual model file or animation rig.
+ * instead of flat-colored. A real (if simple) walk cycle -- opposite-phase
+ * arm/leg swing whose amplitude tracks the avatar's own smoothed horizontal
+ * speed (see PvpSession.Remote/.interpolate), plus a forward lean while
+ * moving and a bank into turns -- is layered on top of the target's own
+ * bob/wander (see {@link com.conner.fps.world.Target}) so a remote player
+ * reads as running or standing rather than gliding, without needing an
+ * actual model file or animation rig.
  */
 public final class EnemyModel {
     private static final float[] ARMOR_COLOR = {0.62f, 0.64f, 0.68f};
     private static final float[] TRIM_COLOR = {0.12f, 0.12f, 0.14f};
     private static final float[] HEAD_COLOR = {0.92f, 0.15f, 0.15f};
 
+    // Swing amplitude (radians) ramps up to these maxima as moveSpeed approaches REFERENCE_SPEED
+    // (roughly a full sprint) -- at a dead stop it's zero, so idle vs. moving is just this fading
+    // out/in smoothly rather than a hard switch between two poses.
+    private static final float MAX_ARM_SWING = 0.95f;
+    private static final float MAX_LEG_SWING = 0.75f;
+    private static final float REFERENCE_SPEED = 9.5f;
+    // A gentle forward lean while moving (more at speed) and a bank into turns (from the avatar's
+    // own yaw turn rate) -- small, stylized amounts that read as motion without looking broken on a
+    // blocky model.
+    private static final float MAX_FORWARD_LEAN = 0.10f;
+    private static final float MAX_TURN_BANK = 0.16f;
+    private static final float TURN_RATE_FOR_MAX_BANK = 3.2f; // rad/s yaw rate that maxes out the bank
+
     private EnemyModel() {
     }
 
-    public static void render(Shader sceneShader, CubeMesh cubeMesh, Texture armorTexture, Texture accentTexture,
-                               Vector3f position, float yaw) {
-        float sway = yaw; // remote players face where they look; no idle animation
-        float armSwing = 0f;
-        float headTurn = 0f;
+    /**
+     * @param surfaceShader the PBR surface shader (surface_fragment.glsl); the body (armor + trim)
+     *                      now draws through it with armorNormal/armorArm bound, same treatment as
+     *                      the terrain and the rifle/SMG skins. The head stays on sceneShader, flat
+     *                      and solidly red -- it's a deliberate "shoot here" marker, not a surface.
+     * @param moveSpeed smoothed horizontal speed estimate (m/s), drives swing amplitude and lean
+     * @param walkPhase accumulating stride phase (advances with distance covered, not just time --
+     *                  see PvpSession.interpolate), drives the swing's own sine
+     * @param turnRate  smoothed yaw turn rate (rad/s), drives the bank-into-turn lean
+     */
+    public static void render(Shader sceneShader, Shader surfaceShader, CubeMesh cubeMesh,
+                               Texture armorTexture, Texture armorNormal, Texture armorArm, Texture whiteTexture,
+                               Texture accentTexture, Vector3f position, float yaw, float moveSpeed, float walkPhase, float turnRate) {
+        float speedT = Math.max(0f, Math.min(1f, moveSpeed / REFERENCE_SPEED));
+        float phase = (float) Math.sin(walkPhase);
+        float armSwing = phase * MAX_ARM_SWING * speedT;   // left arm; right arm (and the opposite leg) mirror it
+        float legSwing = phase * MAX_LEG_SWING * speedT;   // right leg; left leg mirrors it (contralateral gait)
+        float forwardLean = MAX_FORWARD_LEAN * speedT;
+        float bank = Math.max(-MAX_TURN_BANK, Math.min(MAX_TURN_BANK, turnRate / TURN_RATE_FOR_MAX_BANK * MAX_TURN_BANK));
 
-        Matrix4f base = new Matrix4f().translate(position).rotateY(sway);
+        Matrix4f base = new Matrix4f().translate(position).rotateY(yaw).rotateZ(bank).rotateX(forwardLean);
 
+        surfaceShader.use();
+        surfaceShader.setVec2("uvScale", 1f, 1f);
+        surfaceShader.setFloat("cutout", 0f);
         armorTexture.bind(0);
-        sceneShader.setVec2("uvScale", 1f, 1f);
+        armorNormal.bind(1);
+        armorArm.bind(2);
+        whiteTexture.bind(3);
 
-        // Boots
-        drawPart(sceneShader, cubeMesh, base, -0.15f, -0.82f, 0.02f, 0.3f, 0.18f, 0.34f, TRIM_COLOR);
-        drawPart(sceneShader, cubeMesh, base, 0.15f, -0.82f, 0.02f, 0.3f, 0.18f, 0.34f, TRIM_COLOR);
-
-        // Legs
-        drawPart(sceneShader, cubeMesh, base, -0.15f, -0.45f, 0f, 0.26f, 0.6f, 0.26f, ARMOR_COLOR);
-        drawPart(sceneShader, cubeMesh, base, 0.15f, -0.45f, 0f, 0.26f, 0.6f, 0.26f, ARMOR_COLOR);
-
-        // Torso + belt trim
-        drawPart(sceneShader, cubeMesh, base, 0f, 0.22f, 0f, 0.6f, 0.65f, 0.34f, ARMOR_COLOR);
-        drawPart(sceneShader, cubeMesh, base, 0f, -0.1f, 0f, 0.62f, 0.1f, 0.36f, TRIM_COLOR);
+        // Torso + belt trim (unaffected by the walk cycle -- only the limbs swing)
+        drawPart(surfaceShader, cubeMesh, base, 0f, 0.22f, 0f, 0.6f, 0.65f, 0.34f, ARMOR_COLOR);
+        drawPart(surfaceShader, cubeMesh, base, 0f, -0.1f, 0f, 0.62f, 0.1f, 0.36f, TRIM_COLOR);
 
         // Shoulder plates
-        drawPart(sceneShader, cubeMesh, base, -0.4f, 0.52f, 0f, 0.2f, 0.16f, 0.38f, TRIM_COLOR);
-        drawPart(sceneShader, cubeMesh, base, 0.4f, 0.52f, 0f, 0.2f, 0.16f, 0.38f, TRIM_COLOR);
+        drawPart(surfaceShader, cubeMesh, base, -0.4f, 0.52f, 0f, 0.2f, 0.16f, 0.38f, TRIM_COLOR);
+        drawPart(surfaceShader, cubeMesh, base, 0.4f, 0.52f, 0f, 0.2f, 0.16f, 0.38f, TRIM_COLOR);
+
+        // Legs + boots, swinging about the hip, opposite phase from the matching-side arm
+        drawLeg(surfaceShader, cubeMesh, base, -0.15f, -legSwing);
+        drawLeg(surfaceShader, cubeMesh, base, 0.15f, legSwing);
 
         // Arms + hands, swinging about the shoulder, opposite phase from each other
-        drawArm(sceneShader, cubeMesh, base, -0.42f, 0.46f, armSwing);
-        drawArm(sceneShader, cubeMesh, base, 0.42f, 0.46f, -armSwing);
+        drawArm(surfaceShader, cubeMesh, base, -0.42f, 0.46f, armSwing);
+        drawArm(surfaceShader, cubeMesh, base, 0.42f, 0.46f, -armSwing);
 
-        // Head -- kept a solid glowing red so it still reads as "shoot here" at a glance
+        // Head -- kept a solid glowing red so it still reads as "shoot here" at a glance; hand GL
+        // state back to the scene shader first, same pattern as GunModels.drawBoxPbr()/drawGlb().
+        sceneShader.use();
         accentTexture.bind(0);
         sceneShader.setVec2("uvScale", 1f, 1f);
         Matrix4f headModel = new Matrix4f(base)
                 .translate(0f, 0.72f, 0f)
-                .rotateY(headTurn)
                 .scale(0.36f, 0.34f, 0.36f);
         sceneShader.setMat4("model", headModel);
         sceneShader.setMat3("normalMatrix", headModel.normal(new Matrix3f()));
         sceneShader.setVec3("color", HEAD_COLOR[0], HEAD_COLOR[1], HEAD_COLOR[2]);
+        cubeMesh.render();
+    }
+
+    // Hip pivot sits at the top of the leg (where it was a static box before); the leg and its boot
+    // both hang below it so they swing together.
+    private static final float HIP_Y = -0.15f;
+
+    private static void drawLeg(Shader sceneShader, CubeMesh cubeMesh, Matrix4f base, float hipX, float swingAngle) {
+        Matrix4f pivot = new Matrix4f(base).translate(hipX, HIP_Y, 0f).rotateX(swingAngle);
+
+        Matrix4f legModel = new Matrix4f(pivot).translate(0f, -0.3f, 0f).scale(0.26f, 0.6f, 0.26f);
+        sceneShader.setMat4("model", legModel);
+        sceneShader.setMat3("normalMatrix", legModel.normal(new Matrix3f()));
+        sceneShader.setVec3("color", ARMOR_COLOR[0], ARMOR_COLOR[1], ARMOR_COLOR[2]);
+        cubeMesh.render();
+
+        Matrix4f bootModel = new Matrix4f(pivot).translate(0f, -0.67f, 0.02f).scale(0.3f, 0.18f, 0.34f);
+        sceneShader.setMat4("model", bootModel);
+        sceneShader.setMat3("normalMatrix", bootModel.normal(new Matrix3f()));
+        sceneShader.setVec3("color", TRIM_COLOR[0], TRIM_COLOR[1], TRIM_COLOR[2]);
         cubeMesh.render();
     }
 

@@ -1375,6 +1375,12 @@ public class GameServer {
     private static boolean crossesSolid(MapGeo geo, double[] from, double[] to) {
         double[] d = {to[0] - from[0], to[1] - from[1], to[2] - from[2]};
         if (length(d) < 1e-9) return false;
+        // A ramp built into the side of a solid block (the warehouse's bunker ramp climbs the
+        // outside of a block whose full-height box shares the ramp's own footprint) shares that
+        // block's footprint by design. This check otherwise knows nothing about ramps at all, so
+        // without this it would reject every step up such a ramp as "walking through a wall" --
+        // mirrors World.standingOnRamp's client-side exemption for the same reason.
+        if (standingOnRamp(geo, to[0], to[1] - EYE_HEIGHT, to[2])) return false;
         for (double yOff : new double[]{0, -EYE_HEIGHT + 0.05}) {
             double[] o = {from[0], from[1] + yOff, from[2]};
             for (Solid s : geo.solids) {
@@ -1382,6 +1388,26 @@ public class GameServer {
                 double[] t = slab(o, d, s.smin, s.smax);
                 if (t != null && t[1] >= 0 && t[0] <= 1) return true;
             }
+        }
+        return false;
+    }
+
+    // Generous for the same reason the client's RAMP_STAND_CLEARANCE/seam pad are (see World.java):
+    // consecutive ramp segments only share their exact centerline joint, so a segment's own true top
+    // surface can sit a bit off from its neighbor's near a seam, and this has no player-radius notion
+    // of its own to add on top of the ramp's nominal half-extents the way the clients' checks do.
+    private static final double RAMP_STAND_CLEARANCE = 0.35;
+    private static final double RAMP_FOOTPRINT_PAD = 0.65;
+
+    /** Mirrors World.standingOnRamp (and collision.js): true if (x,z) is within some ramp's own
+     * (padded) footprint and feetY is at/above that ramp's own top surface there. */
+    private static boolean standingOnRamp(MapGeo geo, double x, double feetY, double z) {
+        for (Ramp r : geo.ramps) {
+            double[] rel = {x - r.c[0], feetY - r.c[1], z - r.c[2]};
+            double lx = dot(rel, r.axes[0]), ly = dot(rel, r.axes[1]), lz = dot(rel, r.axes[2]);
+            if (Math.abs(lx) > r.half[0] + RAMP_FOOTPRINT_PAD) continue;
+            if (Math.abs(lz) > r.half[2] + RAMP_FOOTPRINT_PAD) continue;
+            if (ly >= r.half[1] - RAMP_STAND_CLEARANCE) return true;
         }
         return false;
     }

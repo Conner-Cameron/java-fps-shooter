@@ -44,6 +44,22 @@ public final class Ramp {
 
     /** Ray hit distance against this ramp's slab (front hits only), or -1. */
     public float rayDistance(float[] o, float[] d, boolean allowInside) {
+        return rayDistance(o, d, allowInside, 0f);
+    }
+
+    /**
+     * Same as {@link #rayDistance(float[], float[], boolean)}, but the slab checked along this
+     * ramp's own length axis is extended by {@code lenPad} beyond its nominal half-length on both
+     * ends. Used only by the ground probe (see World.findGroundY and its RAMP_SEAM_PAD) to close the
+     * small real gap left between two consecutive spiral-staircase segments: each segment is this
+     * exact rectangular box, but adjacent segments turn relative to each other, so their flat end
+     * caps -- both containing the shared joint point but tilted a few degrees apart -- don't quite
+     * meet away from the centerline, most visibly toward the outside of each turn. Padding only the
+     * ground-probe ray (never the player-vs-wall footprint checks, and never the bullet-blocking
+     * ray) means hugging the outside of a curve still finds a floor instead of falling through the
+     * seam, without changing the ramp's actual walkable footprint or its visible size.
+     */
+    public float rayDistance(float[] o, float[] d, boolean allowInside, float lenPad) {
         float[] rel = {o[0] - center.x, o[1] - center.y, o[2] - center.z};
         float[] lo = {rel[0] * axisX.x + rel[1] * axisX.y + rel[2] * axisX.z,
                       rel[0] * axisY.x + rel[1] * axisY.y + rel[2] * axisY.z,
@@ -51,7 +67,7 @@ public final class Ramp {
         float[] ld = {d[0] * axisX.x + d[1] * axisX.y + d[2] * axisX.z,
                       d[0] * axisY.x + d[1] * axisY.y + d[2] * axisY.z,
                       d[0] * axisZ.x + d[1] * axisZ.y + d[2] * axisZ.z};
-        float[] min = {-halfW, -halfT, -halfL}, max = {halfW, halfT, halfL};
+        float[] min = {-halfW, -halfT, -halfL - lenPad}, max = {halfW, halfT, halfL + lenPad};
         return allowInside ? com.conner.fps.util.Ray.aabbDistance(lo, ld, min, max)
                            : com.conner.fps.util.Ray.aabbEntryDistance(lo, ld, min, max);
     }

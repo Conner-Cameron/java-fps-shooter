@@ -18,6 +18,15 @@ public final class Player {
     public static final float BASE_FOV = 70f;
     private static final float WORLD_EDGE = 29.5f; // the ground plane is 60 wide; stay a little inside its edge
     private static final float VOID_Y = -15f;      // below this the player has fallen out of the world
+    // A single frame's horizontal travel (sprinting, at a low frame rate) can be close to the
+    // length of one arena spiral-staircase segment, which would let a single frame's position
+    // update land clean on the far side of a seam's RAMP_SEAM_PAD margin in one jump -- a discrete
+    // step that fixed padding was never sized for (see World.java). Capping each physics step to
+    // this many meters of travel and sub-stepping the rest keeps every single collision/ground
+    // check within the range that margin actually covers, at any frame rate. Pure safety net: at a
+    // normal frame rate this is always far more than one frame's movement, so it changes nothing
+    // about normal movement feel/speed.
+    private static final float MAX_SUBSTEP_DISTANCE = 0.2f;
 
     public final Vector3f position = new Vector3f(0, World.EYE_HEIGHT, 8);
     public float yaw = (float) (-Math.PI / 2);
@@ -186,61 +195,76 @@ public final class Player {
         if (right) { moveX += rightVec.x * velocity; moveZ += rightVec.z * velocity; }
         if (left) { moveX -= rightVec.x * velocity; moveZ -= rightVec.z * velocity; }
 
-        // Resolve X and Z separately so walking diagonally into a wall slides along it.
-        float feetYForXZ = position.y - World.EYE_HEIGHT;
-        if (moveX != 0 && !world.collidesAt(position.x + moveX, feetYForXZ, position.z)) position.x += moveX;
-        if (moveZ != 0 && !world.collidesAt(position.x, feetYForXZ, position.z + moveZ)) position.z += moveZ;
+        // Split this frame's horizontal movement -- and the jump/gravity/ground-snap paired with it
+        // below -- into several smaller steps when it covers a lot of ground in one go (see
+        // MAX_SUBSTEP_DISTANCE). Each step is byte-for-byte the same physics as a single full-size
+        // step, just over a smaller slice of dt and distance, so it sums to exactly the same total
+        // movement either way -- at a normal frame rate one step is already well under the cap, so
+        // steps is always 1 and nothing about normal movement feel/speed changes.
+        float moveDist = (float) Math.hypot(moveX, moveZ);
+        int steps = Math.max(1, (int) Math.ceil(moveDist / MAX_SUBSTEP_DISTANCE));
+        float stepMoveX = moveX / steps, stepMoveZ = moveZ / steps, subDt = dt / steps;
 
-        // Space either climbs (within reach of a climbable box, and not already on top of it) or,
-        // failing that, does a normal jump.
-        World.Climbable climbable = jump ? world.climbableAt(position) : null;
-        if (climbable != null) {
-            startClimb(climbable);
-            return;
-        }
-        if (jump && grounded) {
-            verticalVelocity = JUMP_SPEED;
-            grounded = false;
-        }
-        verticalVelocity -= GRAVITY * dt;
+        for (int step = 0; step < steps; step++) {
+            // Resolve X and Z separately so walking diagonally into a wall slides along it.
+            float feetYForXZ = position.y - World.EYE_HEIGHT;
+            if (stepMoveX != 0 && !world.collidesAt(position.x + stepMoveX, feetYForXZ, position.z)) position.x += stepMoveX;
+            if (stepMoveZ != 0 && !world.collidesAt(position.x, feetYForXZ, position.z + stepMoveZ)) position.z += stepMoveZ;
 
-        float feetY = position.y - World.EYE_HEIGHT;
-        float proposedFeetY = feetY + verticalVelocity * dt;
-
-        if (verticalVelocity > 0) {
-            float headY = feetY + World.PLAYER_HEIGHT;
-            float proposedHeadY = proposedFeetY + World.PLAYER_HEIGHT;
-            float ceilingY = world.findCeilingY(position.x, position.z, headY, proposedHeadY);
-            // Ramps aren't in the plain-box ceiling list, so check them too -- otherwise jumping
-            // into a ramp's underside could clip the player up into its solid interior.
-            if (Float.isNaN(ceilingY) && world.collidesWithRamps(position.x, proposedFeetY, proposedHeadY, position.z)) {
-                ceilingY = headY;
+            // Space either climbs (within reach of a climbable box, and not already on top of it) or,
+            // failing that, does a normal jump.
+            World.Climbable climbable = jump ? world.climbableAt(position) : null;
+            if (climbable != null) {
+                startClimb(climbable);
+                return; // climbing takes over position for the rest of this frame (and beyond)
             }
-            if (!Float.isNaN(ceilingY)) {
-                position.y = ceilingY - World.PLAYER_HEIGHT + World.EYE_HEIGHT;
-                verticalVelocity = 0f;
-            } else {
-                position.y = proposedFeetY + World.EYE_HEIGHT;
-            }
-            grounded = false;
-        } else {
-            float fallDistance = Math.max(0f, feetY - proposedFeetY);
-            float surfaceY = world.findGroundY(position.x, position.z, feetY, fallDistance);
-            if (!Float.isNaN(surfaceY)) {
-                position.y = surfaceY + World.EYE_HEIGHT;
-                verticalVelocity = 0f;
-                grounded = true;
-            } else {
-                position.y = proposedFeetY + World.EYE_HEIGHT;
+            if (jump && grounded) {
+                verticalVelocity = JUMP_SPEED;
                 grounded = false;
             }
-        }
+            verticalVelocity -= GRAVITY * subDt;
 
-        // No input needed -- stepping into a portal's trigger volume teleports on contact, same as
-        // the web client. In PvP this is only a prediction: GameServer makes the same check against
-        // its own authoritative position and is what actually moves the player for everyone else.
-        com.conner.fps.data.MapData.Portal portal = world.portalAt(position);
-        if (portal != null) teleport(portal.to[0], portal.to[1], portal.to[2]);
+            float feetY = position.y - World.EYE_HEIGHT;
+            float proposedFeetY = feetY + verticalVelocity * subDt;
+
+            if (verticalVelocity > 0) {
+                float headY = feetY + World.PLAYER_HEIGHT;
+                float proposedHeadY = proposedFeetY + World.PLAYER_HEIGHT;
+                float ceilingY = world.findCeilingY(position.x, position.z, headY, proposedHeadY);
+                // Ramps aren't in the plain-box ceiling list, so check them too -- otherwise jumping
+                // into a ramp's underside could clip the player up into its solid interior.
+                if (Float.isNaN(ceilingY) && world.collidesWithRamps(position.x, proposedFeetY, proposedHeadY, position.z)) {
+                    ceilingY = headY;
+                }
+                if (!Float.isNaN(ceilingY)) {
+                    position.y = ceilingY - World.PLAYER_HEIGHT + World.EYE_HEIGHT;
+                    verticalVelocity = 0f;
+                } else {
+                    position.y = proposedFeetY + World.EYE_HEIGHT;
+                }
+                grounded = false;
+            } else {
+                float fallDistance = Math.max(0f, feetY - proposedFeetY);
+                float surfaceY = world.findGroundY(position.x, position.z, feetY, fallDistance);
+                if (!Float.isNaN(surfaceY)) {
+                    position.y = surfaceY + World.EYE_HEIGHT;
+                    verticalVelocity = 0f;
+                    grounded = true;
+                } else {
+                    position.y = proposedFeetY + World.EYE_HEIGHT;
+                    grounded = false;
+                }
+            }
+
+            // No input needed -- stepping into a portal's trigger volume teleports on contact, same as
+            // the web client. In PvP this is only a prediction: GameServer makes the same check against
+            // its own authoritative position and is what actually moves the player for everyone else.
+            com.conner.fps.data.MapData.Portal portal = world.portalAt(position);
+            if (portal != null) {
+                teleport(portal.to[0], portal.to[1], portal.to[2]);
+                break; // position just moved elsewhere entirely -- further steps from the old spot make no sense
+            }
+        }
 
         // The ground ends at +-30 and nothing lies below it: without these, walking off the edge
         // falls forever. Keep the player on the ground, and if they somehow end up below the

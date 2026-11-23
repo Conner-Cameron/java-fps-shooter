@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { renderer } from "./core.js";
 
 // Photographic PBR texture sets for the map. Surfaces come from Poly Haven (CC0; see
 // web/assets/textures/LICENSE.txt) and live under web/assets/textures/<set>/: color (sRGB),
@@ -21,6 +22,9 @@ const loaded = {};
 function repeating(t) {
   t.wrapS = THREE.RepeatWrapping;
   t.wrapT = THREE.RepeatWrapping;
+  // These photo textures are tiled across ground/walls/towers seen at grazing angles; without
+  // anisotropic filtering they go blurry/aliased in the distance along the view direction.
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
   return t;
 }
 

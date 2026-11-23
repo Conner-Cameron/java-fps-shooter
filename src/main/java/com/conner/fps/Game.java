@@ -150,7 +150,7 @@ public class Game implements PvpSession.Hooks {
         hud = new Hud();
         textures = new WorldTextures();
         world = new World(MapData.load(), textures);
-        gunModels = new GunModels(textures, pbrShader);
+        gunModels = new GunModels(textures, pbrShader, surfaceShader);
         sounds = new Sounds();
         menus = new Menus(serverDefault);
         menuFonts = new Menus.Fonts(hud.headingFont(), hud.mediumFont(), hud.bodyFont(), hud.smallFont());
@@ -243,7 +243,7 @@ public class Game implements PvpSession.Hooks {
             weapons.updateAds(dt, false);
             Input.resetMouseDelta();
         }
-        gunModels.update(dt, moving, sprinting);
+        gunModels.update(dt, moving, sprinting, weapons.reloading);
     }
 
     private void handleCombatInput(boolean dead) {
@@ -557,6 +557,9 @@ public class Game implements PvpSession.Hooks {
             pbrShader.use();
             pbrShader.setMat4("view", new Matrix4f());
             pbrShader.setVec3("viewPos", 0f, 0f, 0f);
+            surfaceShader.use(); // the rifle/SMG view-model draws through this one too (see GunModels.drawBoxPbr)
+            surfaceShader.setMat4("view", new Matrix4f());
+            surfaceShader.setVec3("viewPos", 0f, 0f, 0f);
             sceneShader.use();
             boolean hideGun = (weapons.spec().scope && weapons.adsBlend > 0.5f) || player.isClimbing();
             gunModels.renderViewModel(sceneShader, cube, weapons.current, weapons.adsBlend, hideGun);
@@ -632,7 +635,8 @@ public class Game implements PvpSession.Hooks {
         if (pvp != null) {
             for (PvpSession.Remote r : pvp.remotes.values()) {
                 if (!r.alive) continue;
-                EnemyModel.render(sceneShader, cube, textures.metal, textures.white, r.position, r.yaw);
+                EnemyModel.render(sceneShader, surfaceShader, cube, textures.metal, textures.metalNormal, textures.metalArm,
+                        textures.white, textures.white, r.position, r.yaw, r.animSpeed, r.walkPhase, r.turnRate);
             }
         }
 
@@ -783,6 +787,11 @@ public class Game implements PvpSession.Hooks {
         world.cleanup();
         world = new World(MapData.load(id), textures);
         mapId = id;
+    }
+
+    /** Test-only hook: lets SelfTest exercise a specific map's (warehouse/office) ramp outside PvP. */
+    public void useMapForTest(String id) {
+        useMap(id);
     }
 
     public void startPvp(String name, String server, String roomMode, String roomCode) {

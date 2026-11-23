@@ -19,7 +19,8 @@
 // ================================================================
 
 import * as THREE from "three";
-import { renderer, scene, camera, BASE_FOV } from "./js/core.js";
+import { renderer, scene, camera, BASE_FOV, renderFrame } from "./js/core.js";
+import { spawnTracer, spawnImpactSparks, spawnMuzzleSmoke, updateVfx } from "./js/vfx.js";
 import { WEAPONS, KNIFE_INDEX } from "./js/weapons.js";
 import { hazardTexture } from "./js/textures.js";
 import { playGunshot, playReloadSound, playMeleeSwing, playHitTick, resumeAudio } from "./js/audio.js";
@@ -28,9 +29,9 @@ import {
   targets, placeTarget, randomArenaPosition, randomTargetHp, randomTargetMotion, randomTargetSize, createPracticeTargets,
   clearPracticeTargets
 } from "./js/practice.js";
-import { createPlayerModel, EYE_OFFSET, lerpAngle } from "./js/playerModel.js";
+import { createPlayerModel, EYE_OFFSET, lerpAngle, animateRemotePlayer } from "./js/playerModel.js";
 import { findGroundY, collidesAt, collidesWithRamps, findCeilingY, portalAt, climbableAt, pushOutOfSolids, PLAYER_HEIGHT } from "./js/collision.js";
-import { showGun, triggerGunFire, updateGunModel, renderWeaponIcons } from "./js/weaponModels.js";
+import { showGun, triggerGunFire, updateGunModel, renderWeaponIcons, muzzleWorldPosition } from "./js/weaponModels.js";
 import { initMenus, isScreenVisible, setOverlayVisible, showScreen, setPvpError } from "./js/screens.js";
 import { connect, disconnect, isConnected, sendMessage, startKeepAlive } from "./js/net.js";
 import { finishLoading } from "./js/assets.js";
@@ -117,9 +118,18 @@ let myHp = MAX_HP;
 function ensureRemotePlayer(id, name) {
   let rp = remotePlayers.get(id);
   if (!rp) {
-    const group = createPlayerModel();
+    const { group, leftArm, rightArm, leftLeg, rightLeg } = createPlayerModel();
     scene.add(group);
-    rp = { group, targetPos: new THREE.Vector3(0, 1.7, 0), targetYaw: 0, name: name || ("Player" + id), kills: 0, alive: true };
+    rp = {
+      group, leftArm, rightArm, leftLeg, rightLeg,
+      targetPos: new THREE.Vector3(0, 1.7, 0), targetYaw: 0, name: name || ("Player" + id), kills: 0, alive: true,
+      // Locomotion animation (see animateRemotePlayer): a smoothed horizontal speed estimate and
+      // yaw turn rate (derived from how fast the eased position/rotation above actually move,
+      // since the server only reports position, not velocity), and an accumulating walk-cycle
+      // phase that advances with distance covered rather than just ticking at a fixed cadence.
+      animSpeed: 0, turnRate: 0, walkPhase: 0,
+      lastPos: new THREE.Vector3(0, 1.7, 0), lastYaw: 0
+    };
     remotePlayers.set(id, rp);
   }
   if (name) rp.name = name;
@@ -152,6 +162,8 @@ function handleServerMessage(msg) {
         rp.targetPos.set(p.pos[0], p.pos[1] - EYE_OFFSET, p.pos[2]);
         rp.group.position.copy(rp.targetPos);
         rp.targetYaw = -p.yaw;
+        rp.group.rotation.y = rp.targetYaw;
+        rp.lastPos.copy(rp.group.position); // this is a snap, not walking -- don't read it as a burst of speed
       }
       setRoomCode(msg.room);
       setStatus(`Connected as ${playerName || "you"}` + (msg.roomPublic === false ? ` — private room ${msg.room}, share the code` : ""));
@@ -238,6 +250,7 @@ function handleServerMessage(msg) {
           rp.alive = true;
           rp.targetPos.set(msg.pos[0], msg.pos[1] - EYE_OFFSET, msg.pos[2]);
           rp.group.position.copy(rp.targetPos);
+          rp.lastPos.copy(rp.group.position); // a respawn snap, not walking -- don't read it as a burst of speed
         }
       }
       break;
@@ -253,6 +266,7 @@ function handleServerMessage(msg) {
         if (rp) {
           rp.targetPos.set(msg.pos[0], msg.pos[1] - EYE_OFFSET, msg.pos[2]);
           rp.group.position.copy(rp.targetPos);
+          rp.lastPos.copy(rp.group.position); // a portal snap, not walking -- don't read it as a burst of speed
         }
       }
       break;
@@ -332,6 +346,15 @@ const WORLD_EDGE = 29.5; // the ground plane is 60 wide; stay a little inside it
 const VOID_Y = -15;      // below this the player has fallen out of the world
 const JUMP_SPEED = 7.0;
 const GRAVITY = 18.0;
+// A single frame's horizontal travel (sprinting, at a low frame rate -- dt is capped at 0.1s below,
+// and the heaviest weapon/sprint combo covers just over 1m at that cap) can be close to the length
+// of one arena spiral-staircase segment, which would let a single frame's position update land
+// clean on the far side of a seam's RAMP_SEAM_PAD margin in one jump -- a discrete step the fixed
+// padding was never sized for (see collision.js). Capping each physics step to this many meters of
+// travel and sub-stepping the rest keeps every single collision/ground check within the range that
+// margin actually covers, at any frame rate. Pure safety net: at a normal frame rate this is always
+// far more than one frame's movement, so it changes nothing about normal movement feel/speed.
+const MAX_SUBSTEP_DISTANCE = 0.2;
 let verticalVelocity = 0;
 let grounded = true;
 
@@ -673,7 +696,19 @@ function shoot() {
   const obstacleHits = raycaster.intersectObjects(bulletBlockers, true);
   const obstacleDist = obstacleHits.length > 0 ? obstacleHits[0].distance : Infinity;
 
-  resolveTargetHit(raycaster.intersectObjects(targets.map((t) => t.mesh)), obstacleDist);
+  const targetHits = raycaster.intersectObjects(targets.map((t) => t.mesh));
+  resolveTargetHit(targetHits, obstacleDist);
+
+  // Tracer + impact VFX are purely cosmetic -- hit detection above already happened without them.
+  const targetDist = targetHits.length > 0 ? targetHits[0].distance : Infinity;
+  const hitDist = Math.min(obstacleDist, targetDist);
+  const muzzlePos = muzzleWorldPosition(currentWeapon);
+  const tracerEnd = Number.isFinite(hitDist)
+    ? camera.position.clone().addScaledVector(forward, hitDist)
+    : camera.position.clone().addScaledVector(forward, 60);
+  spawnTracer(muzzlePos, tracerEnd);
+  spawnMuzzleSmoke(muzzlePos);
+  if (Number.isFinite(hitDist)) spawnImpactSparks(tracerEnd, forward);
 
   if (ammo[currentWeapon] <= 0) requestReload();
 
@@ -708,7 +743,15 @@ function meleeAttack() {
   const obstacleHits = raycaster.intersectObjects(bulletBlockers, true);
   const obstacleDist = obstacleHits.length > 0 ? obstacleHits[0].distance : Infinity;
 
-  resolveTargetHit(raycaster.intersectObjects(targets.map((t) => t.mesh)), obstacleDist);
+  const targetHits = raycaster.intersectObjects(targets.map((t) => t.mesh));
+  resolveTargetHit(targetHits, obstacleDist);
+
+  // A knife has no muzzle/tracer, but a hit still deserves a little spark at the point of contact.
+  const targetDist = targetHits.length > 0 ? targetHits[0].distance : Infinity;
+  const hitDist = Math.min(obstacleDist, targetDist);
+  if (Number.isFinite(hitDist)) {
+    spawnImpactSparks(camera.position.clone().addScaledVector(aimDir, hitDist), aimDir);
+  }
 
   raycaster.far = Infinity; // restore -- shared raycaster, guns need unlimited range
 
@@ -878,31 +921,44 @@ function tick(now) {
       if (keys["KeyD"]) { moveX += right.x * velocity; moveZ += right.z * velocity; }
       if (keys["KeyA"]) { moveX -= right.x * velocity; moveZ -= right.z * velocity; }
 
-      // Resolve X and Z separately (not as one combined step) so walking
-      // diagonally into a wall slides you along it instead of just
-      // stopping dead -- whichever axis isn't blocked still moves.
-      const feetYForXZ = camera.position.y - EYE_HEIGHT;
-      if (moveX !== 0 && !collidesAt(camera.position.x + moveX, feetYForXZ, camera.position.z)) {
-        camera.position.x += moveX;
-      }
-      if (moveZ !== 0 && !collidesAt(camera.position.x, feetYForXZ, camera.position.z + moveZ)) {
-        camera.position.z += moveZ;
-      }
+      // Split this frame's horizontal movement -- and the jump/gravity/ground-snap paired with it
+      // below -- into several smaller steps when it covers a lot of ground in one go (see
+      // MAX_SUBSTEP_DISTANCE). Each step is byte-for-byte the same physics as a single full-size
+      // step, just over a smaller slice of dt and distance, so it sums to exactly the same total
+      // movement either way -- at a normal frame rate one step is already well under the cap, so
+      // steps is always 1 and nothing about normal movement feel/speed changes.
+      const moveDist = Math.hypot(moveX, moveZ);
+      const steps = Math.max(1, Math.ceil(moveDist / MAX_SUBSTEP_DISTANCE));
+      const stepMoveX = moveX / steps, stepMoveZ = moveZ / steps, subDt = dt / steps;
 
-      // Space either climbs (within reach of a climbable box, and not already on top of it) or,
-      // failing that, does a normal jump.
-      const climbable = keys["Space"] ? climbableAt(camera.position.x, camera.position.y, camera.position.z) : null;
-      if (climbable) {
-        startClimb(climbable);
-      } else {
+      for (let step = 0; step < steps; step++) {
+        // Resolve X and Z separately (not as one combined step) so walking
+        // diagonally into a wall slides you along it instead of just
+        // stopping dead -- whichever axis isn't blocked still moves.
+        const feetYForXZ = camera.position.y - EYE_HEIGHT;
+        if (stepMoveX !== 0 && !collidesAt(camera.position.x + stepMoveX, feetYForXZ, camera.position.z)) {
+          camera.position.x += stepMoveX;
+        }
+        if (stepMoveZ !== 0 && !collidesAt(camera.position.x, feetYForXZ, camera.position.z + stepMoveZ)) {
+          camera.position.z += stepMoveZ;
+        }
+
+        // Space either climbs (within reach of a climbable box, and not already on top of it) or,
+        // failing that, does a normal jump.
+        const climbable = keys["Space"] ? climbableAt(camera.position.x, camera.position.y, camera.position.z) : null;
+        if (climbable) {
+          startClimb(climbable);
+          break; // climbing takes over position for the rest of this frame (and beyond) -- no more steps
+        }
+
         if (keys["Space"] && grounded) {
           verticalVelocity = JUMP_SPEED;
           grounded = false;
         }
-        verticalVelocity -= GRAVITY * dt;
+        verticalVelocity -= GRAVITY * subDt;
 
         const feetY = camera.position.y - EYE_HEIGHT;
-        const proposedFeetY = feetY + verticalVelocity * dt;
+        const proposedFeetY = feetY + verticalVelocity * subDt;
 
         if (verticalVelocity > 0) {
           const headY = feetY + PLAYER_HEIGHT;
@@ -913,7 +969,7 @@ function tick(now) {
           // the underside of a ramp (e.g. under the spiral) went completely
           // unchecked and could clip the player up into its solid interior.
           if (ceilingY === null && collidesWithRamps(camera.position.x, proposedFeetY, proposedHeadY, camera.position.z)) {
-            ceilingY = headY; // block the ascent right where it is this frame
+            ceilingY = headY; // block the ascent right where it is this step
           }
           if (ceilingY !== null) {
             camera.position.y = ceilingY - PLAYER_HEIGHT + EYE_HEIGHT;
@@ -939,7 +995,10 @@ function tick(now) {
         // prediction: the server makes the same check against its own position and is what
         // actually moves the player for everyone else (see the "teleport" server message below).
         const enteredPortal = portalAt(camera.position.x, camera.position.y, camera.position.z);
-        if (enteredPortal) teleportLocalPlayer(enteredPortal.to);
+        if (enteredPortal) {
+          teleportLocalPlayer(enteredPortal.to);
+          break; // position just moved elsewhere entirely -- further steps from the old spot make no sense
+        }
       }
     }
 
@@ -1000,16 +1059,18 @@ function tick(now) {
   // vaguely-proportional decoration.
   setCrosshairGap(spreadDegreesToPixels(activeWeapon.hipSpread || 0));
 
-  updateGunModel(currentWeapon, dt, moving, adsBlend, sprinting, climbing);
+  updateGunModel(currentWeapon, dt, moving, adsBlend, sprinting, reloading, climbing);
+  updateVfx(dt);
   sendStateIfDue(now);
 
   for (const rp of remotePlayers.values()) {
     rp.group.position.lerp(rp.targetPos, 0.25);
     rp.group.rotation.y = lerpAngle(rp.group.rotation.y, rp.targetYaw, 0.25);
+    animateRemotePlayer(rp, dt);
   }
 
   renderWeaponIcons(dt, isScreenVisible("loadout"));
-  renderer.render(scene, camera);
+  renderFrame();
   requestAnimationFrame(tick);
 }
 

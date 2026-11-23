@@ -6,6 +6,45 @@ const GROUND_SNAP_MARGIN = 0.1; // a little slack beyond this frame's fall dista
 const DOWN = new THREE.Vector3(0, -1, 0);
 const groundProbeOrigin = new THREE.Vector3();
 const groundRaycaster = new THREE.Raycaster();
+
+// How far past a ramp segment's own nominal half-length (along its own length axis only) the
+// ground probe looks for its surface. Closes a real gap: a consecutive pair of spiral-staircase
+// ramp segments only share their exact centerline joint point, and each segment turns a few
+// degrees relative to its neighbor, so their flat end caps -- both containing that shared point
+// but tilted apart -- don't quite meet away from the centerline (worst toward the outside of each
+// turn). A plain raycast against the visible mesh has no tolerance for that at all, so hugging the
+// outside of a turn could find no ground right at a seam and fall through. Doesn't change a
+// ramp's visible size or (via RAMP_STAND_CLEARANCE below) let the player stand somewhere that
+// reads as obviously wrong.
+const RAMP_SEAM_PAD = 0.3;
+const rampRayLocalOrigin = new THREE.Vector3();
+const rampRayLocalDir = new THREE.Vector3();
+
+/** Ray-vs-OBB entry distance (front faces only, matching a raycast against the mesh) in this
+ * ramp's own local frame, with its length axis padded by RAMP_SEAM_PAD -- or -1 for no hit. */
+function rampRayEntryDistance(r, origin, dir, far) {
+  rampRayLocalOrigin.copy(origin).applyMatrix4(r.invMatrix);
+  rampRayLocalDir.copy(dir).transformDirection(r.invMatrix);
+  const lo = rampRayLocalOrigin, ld = rampRayLocalDir;
+  const min = [-r.halfW, -r.halfT, -r.halfL - RAMP_SEAM_PAD];
+  const max = [r.halfW, r.halfT, r.halfL + RAMP_SEAM_PAD];
+  const o = [lo.x, lo.y, lo.z], d = [ld.x, ld.y, ld.z];
+  let tmin = -Infinity, tmax = Infinity;
+  for (let i = 0; i < 3; i++) {
+    if (Math.abs(d[i]) < 1e-9) {
+      if (o[i] < min[i] || o[i] > max[i]) return -1;
+    } else {
+      let t1 = (min[i] - o[i]) / d[i], t2 = (max[i] - o[i]) / d[i];
+      if (t1 > t2) { const t = t1; t1 = t2; t2 = t; }
+      if (t1 > tmin) tmin = t1;
+      if (t2 < tmax) tmax = t2;
+      if (tmin > tmax) return -1;
+    }
+  }
+  if (tmin < 0 || tmin > far) return -1;
+  return tmin;
+}
+
 // Casts down from just above the player's current feet, far enough to
 // cover however much they're about to fall/step down this frame -- not
 // from high above, which would incorrectly detect a floor several
@@ -13,9 +52,17 @@ const groundRaycaster = new THREE.Raycaster();
 export function findGroundY(x, z, feetY, fallDistance) {
   groundProbeOrigin.set(x, feetY + GROUND_PROBE_UP, z);
   groundRaycaster.set(groundProbeOrigin, DOWN);
-  groundRaycaster.far = GROUND_PROBE_UP + fallDistance + GROUND_SNAP_MARGIN;
+  const far = GROUND_PROBE_UP + fallDistance + GROUND_SNAP_MARGIN;
+  groundRaycaster.far = far;
   const hits = groundRaycaster.intersectObjects(collidables, false);
-  return hits.length > 0 ? hits[0].point.y : null;
+  let best = hits.length > 0 ? hits[0].distance : Infinity;
+  // The mesh raycast above already finds most ramp surfaces directly; this analytic, padded check
+  // is only a safety net for the seam gap described above (see RAMP_SEAM_PAD).
+  for (let i = 0; i < rampColliders.length; i++) {
+    const t = rampRayEntryDistance(rampColliders[i], groundProbeOrigin, DOWN, far);
+    if (t >= 0 && t < best) best = t;
+  }
+  return best === Infinity ? null : groundProbeOrigin.y - best;
 }
 
 // Horizontal collision + ceiling detection against `solidBoxes` -- the
@@ -44,14 +91,21 @@ const playerBox = new THREE.Box3();
 // straight through staircase levels that weren't at their own height.
 const rampLocalFeet = new THREE.Vector3();
 const rampLocalHead = new THREE.Vector3();
-const RAMP_STAND_CLEARANCE = 0.08;
+// Generous on purpose: a consecutive pair of spiral-staircase ramp segments only share their exact
+// centerline joint point, so away from the centerline (hugging either edge) each segment's own
+// true top surface can sit up to ~0.3 off from its neighbor's at the seam (the segments turn a few
+// degrees relative to each other; see RAMP_SEAM_PAD above). This threshold has to clear that seam
+// mismatch so a correctly-standing player isn't vetoed by the adjacent segment, while staying
+// nowhere near the ~3.4 vertical gap between one full loop of the spiral and the next, which is
+// what this check still must tell apart.
+const RAMP_STAND_CLEARANCE = 0.35;
 
 export function collidesWithRamps(x, feetY, headY, z) {
   for (let i = 0; i < rampColliders.length; i++) {
     const r = rampColliders[i];
     rampLocalFeet.set(x, feetY, z).applyMatrix4(r.invMatrix);
     if (Math.abs(rampLocalFeet.x) > r.halfW + PLAYER_RADIUS) continue;
-    if (Math.abs(rampLocalFeet.z) > r.halfL + PLAYER_RADIUS) continue;
+    if (Math.abs(rampLocalFeet.z) > r.halfL + PLAYER_RADIUS + RAMP_SEAM_PAD) continue;
     if (rampLocalFeet.y >= r.halfT - RAMP_STAND_CLEARANCE) continue; // at/above this ramp's own surface
 
     rampLocalHead.set(x, headY, z).applyMatrix4(r.invMatrix);
@@ -62,12 +116,32 @@ export function collidesWithRamps(x, feetY, headY, z) {
   return false;
 }
 
+/** True if (x,z) is within some ramp's own (padded) footprint and feetY is at/above that ramp's
+ * own top surface there -- the same "standing on it" condition collidesWithRamps uses to not
+ * block. A ramp built against the side of a solid block (the warehouse's bunker ramp) shares that
+ * block's footprint by design -- the block is what the ramp climbs up the face of -- so standing
+ * on (or above) the ramp's own surface always wins over the block's full-height solid, or the ramp
+ * would be permanently walled off at its own base. */
+function standingOnRamp(x, feetY, z) {
+  for (let i = 0; i < rampColliders.length; i++) {
+    const r = rampColliders[i];
+    rampLocalFeet.set(x, feetY, z).applyMatrix4(r.invMatrix);
+    if (Math.abs(rampLocalFeet.x) > r.halfW + PLAYER_RADIUS) continue;
+    if (Math.abs(rampLocalFeet.z) > r.halfL + PLAYER_RADIUS + RAMP_SEAM_PAD) continue;
+    if (rampLocalFeet.y >= r.halfT - RAMP_STAND_CLEARANCE) return true;
+  }
+  return false;
+}
+
 export function collidesAt(x, feetY, z) {
   const headY = feetY + PLAYER_HEIGHT;
   playerBox.min.set(x - PLAYER_RADIUS, feetY + STAND_CLEARANCE, z - PLAYER_RADIUS);
   playerBox.max.set(x + PLAYER_RADIUS, headY, z + PLAYER_RADIUS);
   for (let i = 0; i < solidBoxes.length; i++) {
-    if (playerBox.intersectsBox(solidBoxes[i])) return true;
+    if (playerBox.intersectsBox(solidBoxes[i])) {
+      if (standingOnRamp(x, feetY, z)) continue;
+      return true;
+    }
   }
   return collidesWithRamps(x, feetY, headY, z);
 }
@@ -127,7 +201,10 @@ function findOverlappingBox(x, feetY, z) {
   playerBox.min.set(x - PLAYER_RADIUS, feetY + STAND_CLEARANCE, z - PLAYER_RADIUS);
   playerBox.max.set(x + PLAYER_RADIUS, feetY + PLAYER_HEIGHT, z + PLAYER_RADIUS);
   for (let i = 0; i < solidBoxes.length; i++) {
-    if (playerBox.intersectsBox(solidBoxes[i])) return solidBoxes[i];
+    if (playerBox.intersectsBox(solidBoxes[i])) {
+      if (standingOnRamp(x, feetY, z)) continue;
+      return solidBoxes[i];
+    }
   }
   return null;
 }

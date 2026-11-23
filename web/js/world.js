@@ -68,6 +68,8 @@ export function addBox(position, size, color, texture, tileSize) {
   const mat = new THREE.MeshLambertMaterial(matOptions);
   const mesh = new THREE.Mesh(geo, mat);
   mesh.position.set(position[0], position[1], position[2]);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
   scene.add(mesh); // practice blocks live in the scene, not the map (clearWorld leaves them alone)
   return mesh;
 }
@@ -325,6 +327,14 @@ export function buildWorld(MAP) {
   MAP.rocks.forEach(([x, z, s]) => addRock(x, z, s));
   MAP.ramps.forEach((r) => addRamp(r.a, r.b, r.w, r.t));
   (MAP.portals || []).forEach((p) => addPortal(p));
+
+  // Shadows: everything opaque casts and receives; transparent things (window glass, the portal
+  // beam) are excluded from casting -- an opaque shadow from something see-through looks wrong.
+  worldRoot.traverse((obj) => {
+    if (!obj.isMesh) return;
+    obj.castShadow = !(obj.material && obj.material.transparent);
+    obj.receiveShadow = true;
+  });
 }
 
 // Removes the current map's meshes and empties every collision and trigger list, so buildWorld() can

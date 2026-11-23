@@ -16,6 +16,13 @@ uniform vec3 fogColor;
 uniform float fogNear;
 uniform float fogFar;
 
+// A cheap, standard filmic fit (Narkowicz): rolls off bright highlights instead of clipping them to
+// flat white, matching the web client's THREE.ACESFilmicToneMapping for the same look on both clients.
+vec3 acesFilm(vec3 x) {
+    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
 void main() {
     vec3 baseColor = texture(tex, vUV).rgb * color;
 
@@ -32,6 +39,7 @@ void main() {
     float dist = length(viewPos - vWorldPos);
     float fogFactor = clamp((fogFar - dist) / (fogFar - fogNear), 0.0, 1.0);
     vec3 finalColor = mix(fogColor, lit, fogFactor);
+    finalColor = acesFilm(finalColor);
 
     FragColor = vec4(finalColor, alpha);
 }

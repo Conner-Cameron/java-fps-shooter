@@ -2,7 +2,8 @@ import * as THREE from "three";
 import { camera, renderer } from "./core.js";
 import { loadWeaponAssets, makeEnvironment, instantiateWeapon } from "./assets.js";
 import { WEAPONS } from "./weapons.js";
-import { makeCanvasTexture, tiledClone, metalTexture, smgSkinTexture, arSkinTexture } from "./textures.js";
+import { makeCanvasTexture, tiledClone, metalTexture, metalNormal, metalArm, smgSkinTexture, smgSkinNormal, smgSkinArm, arSkinTexture, arSkinNormal, arSkinArm } from "./textures.js";
+import { copyUv1 } from "./pbr.js";
 
 // The rifle is equipped until the loadout screen says otherwise (matches
 // the initial currentWeapon in game.js).
@@ -10,12 +11,22 @@ const DEFAULT_GUN = 1;
 
 function createGunModel(type, customMats) {
   const group = new THREE.Group();
-  const metalMat = (customMats && customMats.metalMat) || new THREE.MeshLambertMaterial({ color: 0x6b6f78, map: tiledClone(metalTexture, 1, 1) });
-  const accentMat = (customMats && customMats.accentMat) || new THREE.MeshLambertMaterial({ color: 0x17181a, map: tiledClone(metalTexture, 1, 1) });
+  // Knife (the only weapon with no customMats): plain brushed-gunmetal PBR, same metal skin as the
+  // player/enemy armor (see playerModel.js) -- one texture, many tints, same as everything else here.
+  const metalMat = (customMats && customMats.metalMat) || new THREE.MeshStandardMaterial({
+    color: 0x6b6f78, map: tiledClone(metalTexture, 1, 1), normalMap: tiledClone(metalNormal, 1, 1),
+    roughnessMap: tiledClone(metalArm, 1, 1), aoMap: aoChannel(metalArm), roughness: 1, metalness: 0
+  });
+  const accentMat = (customMats && customMats.accentMat) || new THREE.MeshStandardMaterial({
+    color: 0x17181a, map: tiledClone(metalTexture, 1, 1), normalMap: tiledClone(metalNormal, 1, 1),
+    roughnessMap: tiledClone(metalArm, 1, 1), aoMap: aoChannel(metalArm), roughness: 1, metalness: 0
+  });
   const flashMat = new THREE.MeshBasicMaterial({ color: 0xfff2b0 });
 
   function part(mat, x, y, z, sx, sy, sz) {
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), mat);
+    const geo = new THREE.BoxGeometry(sx, sy, sz);
+    copyUv1(geo); // needed by the rifle/SMG's aoMap (see rifleMats/smgMats below); harmless for the rest
+    const mesh = new THREE.Mesh(geo, mat);
     mesh.position.set(x, y, z);
     group.add(mesh);
     return mesh;
@@ -97,6 +108,7 @@ const GUN_BASE_POS = { x: 0.32, y: -0.32, z: -0.6 };
 const ADS_GUN_POS = { x: 0, y: -0.16, z: -0.45 }; // raised toward center when aiming (x = 0 centers the sight on the aim line)
 const GUN_RECOIL_DURATION = 0.18;
 const GUN_MUZZLE_FLASH_DURATION = 0.05;
+const RELOAD_ANIM_DURATION = 0.5; // the dip-and-return plays over this window; a longer reload just holds at rest after
 
 // Weapon photo textures: loaded from real reference photos (web/assets/
 // *_reference.png) instead of the procedural metal used by the other
@@ -131,15 +143,24 @@ const sniperMats = makeWeaponPhotoMats("assets/sniper_reference.png", [640, 75, 
 // Rifle and SMG are code-built models with plain materials (no photo sheet for them):
 // the rifle is black polymer with gunmetal parts, the SMG a darker gunmetal with a black
 // furniture set, so each reads differently from the photo-skinned sniper and pistol.
+// Both now get the same PBR treatment as the terrain sets (see pbr.js pbrMaterial()): a color
+// map, a normal map and an ARM map (R = AO, G = roughness, B = metalness = 0) derived from the
+// same panel artwork (see textures.js). aoMap needs uv1, which part()/partR() above now set.
+function aoChannel(tex) {
+  const c = tex.clone();
+  c.needsUpdate = true;
+  c.channel = 1; // sample uv1, not uv -- see pbr.js's own aoMap handling
+  return c;
+}
 // AR: the concept-art skin (blue-black faceted plates, red accents); accent parts take it darkened.
 const rifleMats = {
-  metalMat: new THREE.MeshLambertMaterial({ color: 0xffffff, map: arSkinTexture }),
-  accentMat: new THREE.MeshLambertMaterial({ color: 0x8c8c8c, map: arSkinTexture })
+  metalMat: new THREE.MeshStandardMaterial({ color: 0xffffff, map: arSkinTexture, normalMap: arSkinNormal, roughnessMap: arSkinArm, aoMap: aoChannel(arSkinArm), roughness: 1, metalness: 0 }),
+  accentMat: new THREE.MeshStandardMaterial({ color: 0x8c8c8c, map: arSkinTexture, normalMap: arSkinNormal, roughnessMap: arSkinArm, aoMap: aoChannel(arSkinArm), roughness: 1, metalness: 0 })
 };
 // SMG: the concept-art skin (charcoal panels, amber strips); the accent parts take the same skin darkened.
 const smgMats = {
-  metalMat: new THREE.MeshLambertMaterial({ color: 0xffffff, map: smgSkinTexture }),
-  accentMat: new THREE.MeshLambertMaterial({ color: 0x8c8c8c, map: smgSkinTexture })
+  metalMat: new THREE.MeshStandardMaterial({ color: 0xffffff, map: smgSkinTexture, normalMap: smgSkinNormal, roughnessMap: smgSkinArm, aoMap: aoChannel(smgSkinArm), roughness: 1, metalness: 0 }),
+  accentMat: new THREE.MeshStandardMaterial({ color: 0x8c8c8c, map: smgSkinTexture, normalMap: smgSkinNormal, roughnessMap: smgSkinArm, aoMap: aoChannel(smgSkinArm), roughness: 1, metalness: 0 })
 };
 
 // Knife has no reference photo -- createGunModel() falls back to its
@@ -260,20 +281,37 @@ let gunIdleTime = 0;
 let gunWalkTime = 0;
 let gunMovingFactor = 0;
 let gunRecoilTimer = 0;
+let gunKickYaw = 0; // small per-shot random horizontal kick, decays together with the recoil itself
+let gunReloadAnimT = 0;
+let gunWasReloading = false;
 
 export function triggerGunFire() {
   gunRecoilTimer = GUN_RECOIL_DURATION;
+  gunKickYaw = (Math.random() * 2 - 1) * THREE.MathUtils.degToRad(1.2);
+}
+
+/** The current weapon's muzzle, in world space -- the flash mesh already sits there (see flashPos above). */
+export function muzzleWorldPosition(weaponIdx) {
+  return gunModels[weaponIdx].userData.flash.getWorldPosition(new THREE.Vector3());
 }
 
 let gunSprintFactor = 0;
 
-export function updateGunModel(weaponIdx, dt, moving, adsBlendAmount, sprinting, climbing = false) {
+export function updateGunModel(weaponIdx, dt, moving, adsBlendAmount, sprinting, reloading = false, climbing = false) {
   gunIdleTime += dt;
   gunMovingFactor += ((moving ? 1 : 0) - gunMovingFactor) * Math.min(1, dt * 8);
   gunSprintFactor += ((sprinting && moving ? 1 : 0) - gunSprintFactor) * Math.min(1, dt * 8);
   // Sprinting quickens the cadence on top of the normal walk pace.
   if (moving) gunWalkTime += dt * (9 + gunSprintFactor * 5);
   if (gunRecoilTimer > 0) gunRecoilTimer = Math.max(0, gunRecoilTimer - dt);
+
+  // The dip plays once at the start of a reload and holds at rest afterward, regardless of how
+  // long the reload itself actually takes (a 2.2s sniper reload shouldn't mean 2.2s of motion).
+  if (reloading && !gunWasReloading) gunReloadAnimT = 0;
+  gunWasReloading = reloading;
+  if (reloading) gunReloadAnimT += dt;
+  const reloadPhase = reloading ? Math.min(1, gunReloadAnimT / RELOAD_ANIM_DURATION) : 0;
+  const reloadDip = Math.sin(reloadPhase * Math.PI); // 0 -> 1 -> 0 across the window
 
   // Idle sway and walk bob fade out while aiming -- steadying your aim
   // is the whole point of ADS.
@@ -289,6 +327,10 @@ export function updateGunModel(weaponIdx, dt, moving, adsBlendAmount, sprinting,
   const walkBobY = Math.abs(Math.sin(gunWalkTime)) * bobAmpY * gunMovingFactor * steadiness;
   const sprintTiltZ = Math.sin(gunWalkTime) * THREE.MathUtils.degToRad(3) * gunSprintFactor * gunMovingFactor * steadiness;
   const recoilT = gunRecoilTimer / GUN_RECOIL_DURATION;
+  // Smoothstep instead of the raw linear timer: the kick still snaps out instantly (recoilT jumps to
+  // 1 the instant you fire), but the return now eases in and out instead of sliding back at a flat
+  // rate -- reads as the gun settling, not a wind-up toy running down.
+  const kick = recoilT * recoilT * (3 - 2 * recoilT);
 
   const basePos = {
     x: GUN_BASE_POS.x + (ADS_GUN_POS.x - GUN_BASE_POS.x) * adsBlendAmount,
@@ -299,11 +341,11 @@ export function updateGunModel(weaponIdx, dt, moving, adsBlendAmount, sprinting,
   const activeGun = gunModels[weaponIdx];
   activeGun.position.set(
     basePos.x + idleSwayX + walkBobX,
-    basePos.y + idleSwayY + walkBobY,
-    basePos.z + recoilT * 0.12
+    basePos.y + idleSwayY + walkBobY - reloadDip * 0.16,
+    basePos.z + kick * 0.12
   );
-  activeGun.rotation.y = THREE.MathUtils.degToRad(8) * steadiness;
-  activeGun.rotation.x = -THREE.MathUtils.degToRad(recoilT * 10);
+  activeGun.rotation.y = THREE.MathUtils.degToRad(8) * steadiness + gunKickYaw * kick;
+  activeGun.rotation.x = -THREE.MathUtils.degToRad(kick * 10) + THREE.MathUtils.degToRad(reloadDip * 14);
   activeGun.rotation.z = sprintTiltZ;
   activeGun.userData.flash.visible = gunRecoilTimer > GUN_RECOIL_DURATION - GUN_MUZZLE_FLASH_DURATION;
 
