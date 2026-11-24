@@ -62,6 +62,16 @@ public class GameServer {
     private static final double MIN_SPAWN_DISTANCE = 12.0; // don't spawn this close to any alive player
     private static final int SPAWN_ATTEMPTS = 20;
 
+    // ---- Domination tuning (balance owns these values) ----
+    // Contested zones (both teams present) are paused -- no progress gained or lost -- rather than
+    // decaying or reversing; a simple default core picked so there was something to self-test against.
+    // Swap the body of tickDomination()'s "contested" branch if balance wants decay/reversal instead.
+    private static final double CAPTURE_RATE_PER_SEC = 1.0 / 8.0; // 8s to flip an uncontested zone
+    private static final double SCORE_PER_SEC_PER_ZONE = 1.0;     // each owned zone adds this to its team/sec
+    private static final double DOMINATION_SCORE_LIMIT = 200;
+    private static final long DOMINATION_MATCH_TIME_MS = 10 * 60 * 1000; // 10 minutes
+    private static final long SPAWN_PROTECTION_MS = 1500; // applies on every spawn/respawn, FFA included
+
     // ---------------------------------------------------------- shared map
     // Loaded once at startup from web/map.json -- the very same file the
     // browser client builds its world from, so walls/building/ramps/trees/
@@ -157,6 +167,33 @@ public class GameServer {
     private static final double PORTAL_VERT_TOLERANCE = 1.2;
     private static final double CLIMB_RANGE = 1.3;         // horizontal reach, from the box's nearest face
     private static final double CLIMB_LAND_MARGIN = 0.3;   // once feet are this close to the top, it's "climbed" already
+
+    /** A Domination control point's fixed definition (map data): where it is and how big. */
+    static final class ControlPointDef {
+        final String id, name;
+        final double[] c;
+        final double r;
+
+        ControlPointDef(String id, String name, double[] c, double r) {
+            this.id = id;
+            this.name = name;
+            this.c = c;
+            this.r = r;
+        }
+    }
+
+    /** A rectangular team-spawn region (map data) -- same shape `randomSpawn`'s FFA region already is. */
+    static final class SpawnRegion {
+        final double xMin, xMax, zMin, zMax;
+
+        SpawnRegion(double xMin, double xMax, double zMin, double zMax) {
+            this.xMin = xMin;
+            this.xMax = xMax;
+            this.zMin = zMin;
+            this.zMax = zMax;
+        }
+    }
+
     /** One playable map's static geometry: solids, ramps, portals and climbable boxes. */
     static final class MapGeo {
         final String id, name, blurb;
@@ -164,11 +201,18 @@ public class GameServer {
         final List<Ramp> ramps = new ArrayList<>();
         final List<Portal> portals = new ArrayList<>();
         final List<Climbable> climbables = new ArrayList<>();
+        // Domination (optional -- see loadMapFile): empty/null on maps that don't define a "domination" section.
+        final List<ControlPointDef> controlPoints = new ArrayList<>();
+        SpawnRegion teamSpawnA, teamSpawnB;
 
         MapGeo(String id, String name, String blurb) {
             this.id = id;
             this.name = name;
             this.blurb = blurb;
+        }
+
+        boolean supportsDomination() {
+            return !controlPoints.isEmpty() && teamSpawnA != null && teamSpawnB != null;
         }
     }
 
@@ -212,8 +256,20 @@ public class GameServer {
                         ((Number) p.get("r")).doubleValue(), toDoubleArray((List<Object>) p.get("to"))));
             }
         }
+        if (map.get("domination") instanceof Map) {
+            Map<String, Object> dom = (Map<String, Object>) map.get("domination");
+            for (Object o : (List<Object>) dom.get("controlPoints")) {
+                Map<String, Object> cp = (Map<String, Object>) o;
+                geo.controlPoints.add(new ControlPointDef((String) cp.get("id"), (String) cp.get("name"),
+                        toDoubleArray((List<Object>) cp.get("c")), ((Number) cp.get("r")).doubleValue()));
+            }
+            Map<String, Object> spawns = (Map<String, Object>) dom.get("teamSpawns");
+            geo.teamSpawnA = parseSpawnRegion((Map<String, Object>) spawns.get("teamA"));
+            geo.teamSpawnB = parseSpawnRegion((Map<String, Object>) spawns.get("teamB"));
+        }
         System.out.println("Loaded map: " + geo.solids.size() + " solids, " + geo.ramps.size() + " ramps, " + geo.portals.size()
-                + " portals, " + geo.climbables.size() + " climbables");
+                + " portals, " + geo.climbables.size() + " climbables"
+                + (geo.supportsDomination() ? ", " + geo.controlPoints.size() + " control points" : ""));
     }
 
     private static void loadMaps() throws IOException {
@@ -377,16 +433,39 @@ public class GameServer {
     static final int IDLE_TIMEOUT_MS = 75_000;          // pings every 25s keep a healthy connection well inside this
     private static final String ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I
 
+    /** A Domination control point's live, mutable state within one room's match. */
+    static final class ZoneState {
+        final ControlPointDef def;
+        volatile int owner = -1;        // -1 = neutral, 0/1 = owning team
+        volatile double progress = 0;   // 0..1 toward whichever single team is currently capturing it
+        volatile boolean contested = false;
+
+        ZoneState(ControlPointDef def) {
+            this.def = def;
+        }
+    }
+
     static final class Room {
         final String code;
         final boolean isPublic;
         final MapGeo map;
+        final String gameMode; // "ffa" | "domination"
         final Map<Integer, Player> players = new ConcurrentHashMap<>();
 
-        Room(String code, boolean isPublic, MapGeo map) {
+        // Domination-only runtime state; left empty/zero and unused for "ffa" rooms.
+        final List<ZoneState> zones = new ArrayList<>();
+        final double[] teamScores = new double[2];
+        final long matchStartMs = System.currentTimeMillis();
+        volatile boolean matchEnded = false;
+
+        Room(String code, boolean isPublic, MapGeo map, String gameMode) {
             this.code = code;
             this.isPublic = isPublic;
             this.map = map;
+            this.gameMode = gameMode;
+            if ("domination".equals(gameMode)) {
+                for (ControlPointDef def : map.controlPoints) zones.add(new ZoneState(def));
+            }
         }
 
         boolean isFull() {
@@ -433,9 +512,11 @@ public class GameServer {
 
     /**
      * Puts a player in a room according to how they asked to join. Returns null on
-     * success or a short human-readable reason if they can't join.
+     * success or a short human-readable reason if they can't join. {@code gameMode}
+     * ("ffa"/"domination") only matters for "create" and "quick" -- "code" joins
+     * whatever room already exists under that code, gameMode and all.
      */
-    private static String placeInRoom(Player p, String mode, String code, String mapId) {
+    private static String placeInRoom(Player p, String mode, String code, String mapId, String gameMode) {
         synchronized (roomLock) {
             Room room = null;
             if ("code".equals(mode)) {
@@ -443,23 +524,40 @@ public class GameServer {
                 if (room == null) return "No room with that code";
                 if (room.isFull()) return "That room is full";
             } else if ("create".equals(mode)) {
-                room = new Room(newRoomCode(), false, mapFor(mapId));
+                // Domination is Arena-only for now -- the client UI is expected to lock the map picker
+                // accordingly, but the server never trusts that; it picks the map itself here.
+                MapGeo geo = "domination".equals(gameMode) ? mapFor(DEFAULT_MAP) : mapFor(mapId);
+                room = new Room(newRoomCode(), false, geo, gameMode);
                 rooms.put(room.code, room);
-            } else { // quick play: the fullest public room that still has space, else a new one
+            } else { // quick play: the fullest public same-gameMode room that still has space, else a new one
                 for (Room r : rooms.values()) {
-                    if (r.isPublic && !r.isFull() && (room == null || r.players.size() > room.players.size())) room = r;
+                    if (r.isPublic && !r.isFull() && r.gameMode.equals(gameMode)
+                            && (room == null || r.players.size() > room.players.size())) room = r;
                 }
                 if (room == null) {
-                    room = new Room(newRoomCode(), true, randomMap());
+                    MapGeo geo = "domination".equals(gameMode) ? mapFor(DEFAULT_MAP) : randomMap();
+                    room = new Room(newRoomCode(), true, geo, gameMode);
                     rooms.put(room.code, room);
                 }
             }
+            if ("domination".equals(room.gameMode)) assignTeam(room, p);
             p.room = room;
             p.setPos(randomSpawn(room, p), true);
+            p.spawnProtectedUntilMs = System.currentTimeMillis() + SPAWN_PROTECTION_MS;
             p.syncPendingSinceMs = System.currentTimeMillis();
             room.players.put(p.id, p);
             return null;
         }
+    }
+
+    /** Assigns the newly-joining player to whichever team currently has fewer players (ties -> team 0). */
+    private static void assignTeam(Room room, Player p) {
+        int countA = 0, countB = 0;
+        for (Player other : room.players.values()) {
+            if (other.team == 0) countA++;
+            else if (other.team == 1) countB++;
+        }
+        p.team = countA <= countB ? 0 : 1;
     }
 
     private static void leaveRoom(Player p) {
@@ -505,6 +603,7 @@ public class GameServer {
         stats = new Stats(new File(System.getenv().getOrDefault("STATS_FILE", "data/stats.json")));
         scheduler.scheduleAtFixedRate(stats::saveIfDirty, 20, 20, TimeUnit.SECONDS);
         scheduler.scheduleAtFixedRate(GameServer::pingEveryone, 1, 2, TimeUnit.SECONDS);
+        scheduler.scheduleAtFixedRate(GameServer::tickDomination, 1, 1, TimeUnit.SECONDS);
         Runtime.getRuntime().addShutdownHook(new Thread(stats::saveIfDirty));
 
         try (ServerSocket serverSocket = new ServerSocket(port)) {
@@ -939,6 +1038,8 @@ public class GameServer {
         volatile Room room;          // null until the player has joined one
         volatile double rttMs = 0;   // round trip to this player, measured by the server's own pings (see pingEveryone)
         volatile boolean climbing = false; // mid-climb (see the "climb" message); blocks starting another
+        volatile int team = -1;      // 0/1 in Domination rooms (see assignTeam), -1 (no team) everywhere else
+        volatile long spawnProtectedUntilMs = 0; // brief post-spawn immunity from being targeted, see handleShoot
 
         // Recent positions with server-receive timestamps, so a shot can be checked against where the
         // shooter SAW this player (lag compensation, see handleShoot) instead of where they are now.
@@ -1022,21 +1123,37 @@ public class GameServer {
     }
 
     /**
-     * Picks a random spawn point, retrying up to SPAWN_ATTEMPTS times to find
-     * one at least MIN_SPAWN_DISTANCE from every other alive player (dead
-     * players' stale positions don't count -- they're not an active threat).
-     * {@code excludeSelf} is the respawning player themselves, whose own
-     * (pre-respawn) position obviously shouldn't count against them. If no
-     * attempt clears the minimum, falls back to whichever candidate ended up
-     * farthest from the nearest player, rather than an infinite retry loop.
+     * Picks a random spawn point. In Domination rooms this draws from the respawning player's own
+     * team's spawn region (map data); everywhere else (FFA, or a Domination map missing spawn data)
+     * it falls back to the original hardcoded region below.
      */
     private static double[] randomSpawn(Room room, Player excludeSelf) {
+        if ("domination".equals(room.gameMode)) {
+            SpawnRegion region = excludeSelf.team == 1 ? room.map.teamSpawnB : room.map.teamSpawnA;
+            if (region != null) {
+                double[] spawn = randomSpawnInRegion(room, excludeSelf, region.xMin, region.xMax, region.zMin, region.zMax);
+                if (spawn != null) return spawn;
+            }
+        }
+        double[] spawn = randomSpawnInRegion(room, excludeSelf, -17, 17, -28, -2);
+        return spawn != null ? spawn : new double[]{0, 1.7, 8}; // open ground
+    }
+
+    /**
+     * Retries up to SPAWN_ATTEMPTS times to find a point in [xMin,xMax]x[zMin,zMax] at least
+     * MIN_SPAWN_DISTANCE from every other alive player (dead players' stale positions don't count --
+     * they're not an active threat). {@code excludeSelf} is the respawning player themselves, whose
+     * own (pre-respawn) position obviously shouldn't count against them. If no attempt clears the
+     * minimum, falls back to whichever candidate ended up farthest from the nearest player; returns
+     * null only if every attempt landed inside a wall/tree/rock (the caller then falls back further).
+     */
+    private static double[] randomSpawnInRegion(Room room, Player excludeSelf, double xMin, double xMax, double zMin, double zMax) {
         double[] best = null;
         double bestMinDist = -1;
 
         for (int attempt = 0; attempt < SPAWN_ATTEMPTS; attempt++) {
-            double x = (random.nextDouble() - 0.5) * 34;
-            double z = -2 - random.nextDouble() * 26;
+            double x = xMin + random.nextDouble() * (xMax - xMin);
+            double z = zMin + random.nextDouble() * (zMax - zMin);
             if (spawnBlocked(room.map, x, z)) continue; // never spawn inside a wall/tree/rock
 
             double minDist = Double.MAX_VALUE;
@@ -1056,7 +1173,7 @@ public class GameServer {
                 best = new double[]{x, 1.7, z};
             }
         }
-        return best != null ? best : new double[]{0, 1.7, 8}; // open ground
+        return best; // null if every attempt was spawn-blocked
     }
 
     /** Sent once the player has been placed in a room. */
@@ -1065,20 +1182,25 @@ public class GameServer {
         List<String> others = new ArrayList<>();
         for (Player p : room.players.values()) {
             if (p.id == player.id) continue;
-            others.add(Json.obj("id", p.id, "name", p.name, "kills", p.kills, "hp", p.hp, "pos", p.pos, "yaw", p.yaw, "pitch", p.pitch));
+            others.add(Json.obj("id", p.id, "name", p.name, "kills", p.kills, "hp", p.hp, "pos", p.pos, "yaw", p.yaw,
+                    "pitch", p.pitch, "team", p.team));
         }
         player.sendText(Json.obj(
                 "type", "welcome",
                 "id", player.id,
                 "pos", player.pos, // server-assigned spawn; the client teleports here
+                "gameMode", room.gameMode,
+                "team", player.team, // -1 outside Domination
                 "killLimit", KILL_LIMIT,
+                "scoreLimit", DOMINATION_SCORE_LIMIT,
+                "matchTimeMs", DOMINATION_MATCH_TIME_MS,
                 "room", room.code,
                 "roomPublic", room.isPublic,
                 "map", room.map.id,
                 "mapName", room.map.name,
                 "maxPlayers", MAX_PLAYERS_PER_ROOM,
                 "players", Json.raw("[" + String.join(",", others) + "]")));
-        room.broadcastExcept(player.id, Json.obj("type", "playerJoined", "id", player.id, "name", player.name));
+        room.broadcastExcept(player.id, Json.obj("type", "playerJoined", "id", player.id, "name", player.name, "team", player.team));
     }
 
     // ------------------------------------------------------------ messages
@@ -1102,7 +1224,8 @@ public class GameServer {
                 player.name = sanitizeName(obj.get("name"), player.id);
                 Object modeObj = obj.get("mode");
                 String mode = "quick".equals(modeObj) || "create".equals(modeObj) || "code".equals(modeObj) ? (String) modeObj : "quick";
-                String failure = placeInRoom(player, mode, sanitizeCode(obj.get("code")), obj.get("map") instanceof String ? (String) obj.get("map") : null);
+                String gameMode = "domination".equals(obj.get("gameMode")) ? "domination" : "ffa";
+                String failure = placeInRoom(player, mode, sanitizeCode(obj.get("code")), obj.get("map") instanceof String ? (String) obj.get("map") : null, gameMode);
                 if (failure != null) {
                     player.sendText(Json.obj("type", "error", "reason", failure));
                     scheduler.schedule(() -> closeQuietly(player.socket), 200, TimeUnit.MILLISECONDS);
@@ -1251,7 +1374,7 @@ public class GameServer {
         Player closest = null;
         double closestDist = Double.MAX_VALUE;
         for (Player other : room.players.values()) {
-            if (other.id == shooter.id || !other.alive) continue;
+            if (other.id == shooter.id || !other.alive || System.currentTimeMillis() < other.spawnProtectedUntilMs) continue;
             Double dist = intersectAABB(origin, dir, other.posAt(hitTime));
             if (dist != null && dist < obstacleDist && dist <= WEAPON_RANGE[weaponIdx] && dist < closestDist) {
                 closestDist = dist;
@@ -1282,12 +1405,12 @@ public class GameServer {
         stats.addKill(shooter.name, victim.name);
         room.broadcast(Json.obj("type", "kill", "shooterId", shooter.id, "victimId", victim.id, "shooterKills", shooter.kills));
 
-        if (shooter.kills >= KILL_LIMIT) {
+        if ("ffa".equals(room.gameMode) && shooter.kills >= KILL_LIMIT) {
             stats.addWin(shooter.name);
-            room.broadcast(Json.obj("type", "matchOver", "winnerId", shooter.id, "winnerName", shooter.name, "score", shooter.kills));
+            room.broadcast(Json.obj("type", "matchOver", "mode", "ffa", "winnerId", shooter.id, "winnerName", shooter.name, "score", shooter.kills));
             scheduler.schedule(() -> {
                 for (Player p : room.players.values()) p.kills = 0;
-                room.broadcast(Json.obj("type", "matchReset"));
+                room.broadcast(Json.obj("type", "matchReset", "mode", "ffa"));
             }, MATCH_RESET_DELAY_MS, TimeUnit.MILLISECONDS);
         }
 
@@ -1298,6 +1421,7 @@ public class GameServer {
             victim.syncPendingSinceMs = System.currentTimeMillis();
             victim.hp = MAX_HP;
             victim.alive = true;
+            victim.spawnProtectedUntilMs = System.currentTimeMillis() + SPAWN_PROTECTION_MS;
             victim.reloading = false;
             victim.ammo = fullMagazines();
             // Broadcast to everyone (not just the victim) as its own "respawn" message
@@ -1311,10 +1435,107 @@ public class GameServer {
         if (emptiedMag) startReload(shooter, weaponIdx); // the killing shot itself also emptied the mag
     }
 
+    // ------------------------------------------------------------ Domination
+
+    /**
+     * Runs every second for every Domination room: advances zone capture/contest state, ticks each
+     * owned zone's score, and broadcasts the result unconditionally (not just on change) so a dropped
+     * packet never desyncs a client's view of the match by more than a second -- same philosophy as
+     * pingEveryone. Also checks the win condition every tick (see checkDominationWin).
+     */
+    private static void tickDomination() {
+        for (Room room : rooms.values()) {
+            if (!"domination".equals(room.gameMode) || room.matchEnded) continue;
+
+            for (ZoneState z : room.zones) {
+                boolean teamAPresent = false, teamBPresent = false;
+                for (Player p : room.players.values()) {
+                    if (!p.alive || p.room != room) continue;
+                    double dx = p.pos[0] - z.def.c[0], dz = p.pos[2] - z.def.c[2];
+                    if (dx * dx + dz * dz > z.def.r * z.def.r) continue;
+                    if (p.team == 0) teamAPresent = true;
+                    else if (p.team == 1) teamBPresent = true;
+                }
+
+                z.contested = teamAPresent && teamBPresent;
+                if (z.contested) {
+                    continue; // paused: no progress gained or lost while both teams are present
+                }
+                int present = teamAPresent ? 0 : (teamBPresent ? 1 : -1);
+                if (present < 0 || present == z.owner) {
+                    z.progress = 0; // empty, or already owned by the only team there -- nothing to capture
+                    continue;
+                }
+                z.progress += CAPTURE_RATE_PER_SEC;
+                if (z.progress >= 1.0) {
+                    z.progress = 0;
+                    z.owner = present;
+                }
+            }
+
+            for (ZoneState z : room.zones) {
+                if (z.owner >= 0) room.teamScores[z.owner] += SCORE_PER_SEC_PER_ZONE;
+            }
+
+            broadcastZoneUpdate(room);
+            checkDominationWin(room);
+        }
+    }
+
+    private static void broadcastZoneUpdate(Room room) {
+        List<String> zoneJson = new ArrayList<>();
+        for (ZoneState z : room.zones) {
+            zoneJson.add(Json.obj("id", z.def.id, "owner", z.owner, "progress", z.progress, "contested", z.contested));
+        }
+        room.broadcast(Json.obj("type", "zoneUpdate",
+                "zones", Json.raw("[" + String.join(",", zoneJson) + "]"),
+                "scores", Json.raw(Json.obj("teamA", room.teamScores[0], "teamB", room.teamScores[1]))));
+    }
+
+    /** Win by score cap, else by higher score once the time limit elapses (ties favor team 0). */
+    private static void checkDominationWin(Room room) {
+        if (room.matchEnded) return;
+        int winner = -1;
+        String reason = null;
+        if (room.teamScores[0] >= DOMINATION_SCORE_LIMIT) { winner = 0; reason = "scoreLimit"; }
+        else if (room.teamScores[1] >= DOMINATION_SCORE_LIMIT) { winner = 1; reason = "scoreLimit"; }
+        else if (System.currentTimeMillis() - room.matchStartMs >= DOMINATION_MATCH_TIME_MS) {
+            winner = room.teamScores[0] >= room.teamScores[1] ? 0 : 1;
+            reason = "timeLimit";
+        }
+        if (winner < 0) return;
+
+        room.matchEnded = true;
+        for (Player p : room.players.values()) {
+            if (p.team == winner) stats.addWin(p.name);
+        }
+        room.broadcast(Json.obj("type", "matchOver", "mode", "domination", "winningTeam", winner,
+                "scores", Json.raw(Json.obj("teamA", room.teamScores[0], "teamB", room.teamScores[1])), "reason", reason));
+
+        scheduler.schedule(() -> {
+            room.teamScores[0] = 0;
+            room.teamScores[1] = 0;
+            for (ZoneState z : room.zones) {
+                z.owner = -1;
+                z.progress = 0;
+                z.contested = false;
+            }
+            for (Player p : room.players.values()) p.kills = 0;
+            room.matchEnded = false;
+            room.broadcast(Json.obj("type", "matchReset", "mode", "domination"));
+        }, MATCH_RESET_DELAY_MS, TimeUnit.MILLISECONDS);
+    }
+
     private static double[] toDoubleArray(List<Object> list) {
         double[] arr = new double[list.size()];
         for (int i = 0; i < list.size(); i++) arr[i] = ((Number) list.get(i)).doubleValue();
         return arr;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static SpawnRegion parseSpawnRegion(Map<String, Object> r) {
+        return new SpawnRegion(((Number) r.get("xMin")).doubleValue(), ((Number) r.get("xMax")).doubleValue(),
+                ((Number) r.get("zMin")).doubleValue(), ((Number) r.get("zMax")).doubleValue());
     }
 
     private static final double ORIGIN_TOLERANCE = 2.5, ORIGIN_TOLERANCE_MELEE = 1.0;

@@ -453,7 +453,7 @@ public class Game implements PvpSession.Hooks {
                 pvp = new PvpSession(client, a.name);
                 String url = a.server.isEmpty() ? serverDefault : a.server;
                 menuHint = "";
-                client.connect(url, a.name, a.roomMode, a.roomCode, a.map);
+                client.connect(url, a.name, a.roomMode, a.roomCode, a.map, a.gameMode);
                 beginPlaying();
                 break;
             case Menus.Action.RESUME:
@@ -635,8 +635,11 @@ public class Game implements PvpSession.Hooks {
         if (pvp != null) {
             for (PvpSession.Remote r : pvp.remotes.values()) {
                 if (!r.alive) continue;
+                float[] armorColor = r.team == 0 || r.team == 1 ? EnemyModel.TEAM_ARMOR_COLOR[r.team] : EnemyModel.ARMOR_COLOR;
+                float[] trimColor = r.team == 0 || r.team == 1 ? EnemyModel.TEAM_TRIM_COLOR[r.team] : EnemyModel.TRIM_COLOR;
                 EnemyModel.render(sceneShader, surfaceShader, cube, textures.metal, textures.metalNormal, textures.metalArm,
-                        textures.white, textures.white, r.position, r.yaw, r.animSpeed, r.walkPhase, r.turnRate);
+                        textures.white, textures.white, r.position, r.yaw, r.animSpeed, r.walkPhase, r.turnRate,
+                        armorColor, trimColor);
             }
         }
 
@@ -666,7 +669,10 @@ public class Game implements PvpSession.Hooks {
             d.playerCount = pvp.remotes.size() + 1;
             d.health = pvp.myHp;
             d.maxHealth = PvpSession.MAX_HP;
-            d.scoreboard = pvp.scoreboard();
+            d.domination = "domination".equals(pvp.gameMode);
+            d.scoreboard = d.domination
+                    ? pvp.teamScoreboard().stream().map(line -> new String[]{line, ""}).toList()
+                    : pvp.scoreboard();
             d.status = pvp.statusText();
             d.roomCode = pvp.roomCode;
             d.dead = pvp.dead && state == State.PLAYING;
@@ -795,12 +801,18 @@ public class Game implements PvpSession.Hooks {
     }
 
     public void startPvp(String name, String server, String roomMode, String roomCode) {
+        startPvp(name, server, roomMode, roomCode, "ffa");
+    }
+
+    /** As above; {@code gameMode} is "ffa" (default) or "domination" -- self-test only (the real UI goes through Menus). */
+    public void startPvp(String name, String server, String roomMode, String roomCode, String gameMode) {
         Menus.Action a = new Menus.Action();
         a.type = Menus.Action.START_PVP;
         a.name = name;
         a.server = server;
         a.roomMode = roomMode;
         a.roomCode = roomCode;
+        a.gameMode = gameMode;
         applyMenuAction(a);
     }
 

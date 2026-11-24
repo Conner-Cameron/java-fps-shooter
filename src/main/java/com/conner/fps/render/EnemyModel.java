@@ -18,8 +18,12 @@ import org.joml.Vector3f;
  * actual model file or animation rig.
  */
 public final class EnemyModel {
-    private static final float[] ARMOR_COLOR = {0.62f, 0.64f, 0.68f};
-    private static final float[] TRIM_COLOR = {0.12f, 0.12f, 0.14f};
+    /** Neutral FFA tint -- unchanged default for every call that doesn't pass a team color. */
+    public static final float[] ARMOR_COLOR = {0.62f, 0.64f, 0.68f};
+    public static final float[] TRIM_COLOR = {0.12f, 0.12f, 0.14f};
+    // Same hues as the web client's TEAM_COLORS (game.js).
+    public static final float[][] TEAM_ARMOR_COLOR = {{0.23f, 0.44f, 0.66f}, {0.79f, 0.48f, 0.12f}};
+    public static final float[][] TEAM_TRIM_COLOR = {{0.08f, 0.20f, 0.36f}, {0.48f, 0.29f, 0.07f}};
     private static final float[] HEAD_COLOR = {0.92f, 0.15f, 0.15f};
 
     // Swing amplitude (radians) ramps up to these maxima as moveSpeed approaches REFERENCE_SPEED
@@ -47,10 +51,14 @@ public final class EnemyModel {
      * @param walkPhase accumulating stride phase (advances with distance covered, not just time --
      *                  see PvpSession.interpolate), drives the swing's own sine
      * @param turnRate  smoothed yaw turn rate (rad/s), drives the bank-into-turn lean
+     * @param armorColor/trimColor tint for the PBR-textured body (torso/shoulders/limbs) -- pass
+     *                  ARMOR_COLOR/TRIM_COLOR for the neutral FFA look, or TEAM_ARMOR_COLOR[team]/
+     *                  TEAM_TRIM_COLOR[team] in a Domination match. The head stays HEAD_COLOR always.
      */
     public static void render(Shader sceneShader, Shader surfaceShader, CubeMesh cubeMesh,
                                Texture armorTexture, Texture armorNormal, Texture armorArm, Texture whiteTexture,
-                               Texture accentTexture, Vector3f position, float yaw, float moveSpeed, float walkPhase, float turnRate) {
+                               Texture accentTexture, Vector3f position, float yaw, float moveSpeed, float walkPhase, float turnRate,
+                               float[] armorColor, float[] trimColor) {
         float speedT = Math.max(0f, Math.min(1f, moveSpeed / REFERENCE_SPEED));
         float phase = (float) Math.sin(walkPhase);
         float armSwing = phase * MAX_ARM_SWING * speedT;   // left arm; right arm (and the opposite leg) mirror it
@@ -69,20 +77,20 @@ public final class EnemyModel {
         whiteTexture.bind(3);
 
         // Torso + belt trim (unaffected by the walk cycle -- only the limbs swing)
-        drawPart(surfaceShader, cubeMesh, base, 0f, 0.22f, 0f, 0.6f, 0.65f, 0.34f, ARMOR_COLOR);
-        drawPart(surfaceShader, cubeMesh, base, 0f, -0.1f, 0f, 0.62f, 0.1f, 0.36f, TRIM_COLOR);
+        drawPart(surfaceShader, cubeMesh, base, 0f, 0.22f, 0f, 0.6f, 0.65f, 0.34f, armorColor);
+        drawPart(surfaceShader, cubeMesh, base, 0f, -0.1f, 0f, 0.62f, 0.1f, 0.36f, trimColor);
 
         // Shoulder plates
-        drawPart(surfaceShader, cubeMesh, base, -0.4f, 0.52f, 0f, 0.2f, 0.16f, 0.38f, TRIM_COLOR);
-        drawPart(surfaceShader, cubeMesh, base, 0.4f, 0.52f, 0f, 0.2f, 0.16f, 0.38f, TRIM_COLOR);
+        drawPart(surfaceShader, cubeMesh, base, -0.4f, 0.52f, 0f, 0.2f, 0.16f, 0.38f, trimColor);
+        drawPart(surfaceShader, cubeMesh, base, 0.4f, 0.52f, 0f, 0.2f, 0.16f, 0.38f, trimColor);
 
         // Legs + boots, swinging about the hip, opposite phase from the matching-side arm
-        drawLeg(surfaceShader, cubeMesh, base, -0.15f, -legSwing);
-        drawLeg(surfaceShader, cubeMesh, base, 0.15f, legSwing);
+        drawLeg(surfaceShader, cubeMesh, base, -0.15f, -legSwing, armorColor, trimColor);
+        drawLeg(surfaceShader, cubeMesh, base, 0.15f, legSwing, armorColor, trimColor);
 
         // Arms + hands, swinging about the shoulder, opposite phase from each other
-        drawArm(surfaceShader, cubeMesh, base, -0.42f, 0.46f, armSwing);
-        drawArm(surfaceShader, cubeMesh, base, 0.42f, 0.46f, -armSwing);
+        drawArm(surfaceShader, cubeMesh, base, -0.42f, 0.46f, armSwing, armorColor, trimColor);
+        drawArm(surfaceShader, cubeMesh, base, 0.42f, 0.46f, -armSwing, armorColor, trimColor);
 
         // Head -- kept a solid glowing red so it still reads as "shoot here" at a glance; hand GL
         // state back to the scene shader first, same pattern as GunModels.drawBoxPbr()/drawGlb().
@@ -102,19 +110,20 @@ public final class EnemyModel {
     // both hang below it so they swing together.
     private static final float HIP_Y = -0.15f;
 
-    private static void drawLeg(Shader sceneShader, CubeMesh cubeMesh, Matrix4f base, float hipX, float swingAngle) {
+    private static void drawLeg(Shader sceneShader, CubeMesh cubeMesh, Matrix4f base, float hipX, float swingAngle,
+                                 float[] armorColor, float[] trimColor) {
         Matrix4f pivot = new Matrix4f(base).translate(hipX, HIP_Y, 0f).rotateX(swingAngle);
 
         Matrix4f legModel = new Matrix4f(pivot).translate(0f, -0.3f, 0f).scale(0.26f, 0.6f, 0.26f);
         sceneShader.setMat4("model", legModel);
         sceneShader.setMat3("normalMatrix", legModel.normal(new Matrix3f()));
-        sceneShader.setVec3("color", ARMOR_COLOR[0], ARMOR_COLOR[1], ARMOR_COLOR[2]);
+        sceneShader.setVec3("color", armorColor[0], armorColor[1], armorColor[2]);
         cubeMesh.render();
 
         Matrix4f bootModel = new Matrix4f(pivot).translate(0f, -0.67f, 0.02f).scale(0.3f, 0.18f, 0.34f);
         sceneShader.setMat4("model", bootModel);
         sceneShader.setMat3("normalMatrix", bootModel.normal(new Matrix3f()));
-        sceneShader.setVec3("color", TRIM_COLOR[0], TRIM_COLOR[1], TRIM_COLOR[2]);
+        sceneShader.setVec3("color", trimColor[0], trimColor[1], trimColor[2]);
         cubeMesh.render();
     }
 
@@ -129,19 +138,20 @@ public final class EnemyModel {
     }
 
     private static void drawArm(Shader sceneShader, CubeMesh cubeMesh, Matrix4f base,
-                                 float shoulderX, float shoulderY, float swingAngle) {
+                                 float shoulderX, float shoulderY, float swingAngle,
+                                 float[] armorColor, float[] trimColor) {
         Matrix4f pivot = new Matrix4f(base).translate(shoulderX, shoulderY, 0f).rotateX(swingAngle);
 
         Matrix4f armModel = new Matrix4f(pivot).translate(0f, -0.25f, 0f).scale(0.18f, 0.46f, 0.18f);
         sceneShader.setMat4("model", armModel);
         sceneShader.setMat3("normalMatrix", armModel.normal(new Matrix3f()));
-        sceneShader.setVec3("color", ARMOR_COLOR[0], ARMOR_COLOR[1], ARMOR_COLOR[2]);
+        sceneShader.setVec3("color", armorColor[0], armorColor[1], armorColor[2]);
         cubeMesh.render();
 
         Matrix4f handModel = new Matrix4f(pivot).translate(0f, -0.52f, 0f).scale(0.16f, 0.14f, 0.16f);
         sceneShader.setMat4("model", handModel);
         sceneShader.setMat3("normalMatrix", handModel.normal(new Matrix3f()));
-        sceneShader.setVec3("color", TRIM_COLOR[0], TRIM_COLOR[1], TRIM_COLOR[2]);
+        sceneShader.setVec3("color", trimColor[0], trimColor[1], trimColor[2]);
         cubeMesh.render();
     }
 }

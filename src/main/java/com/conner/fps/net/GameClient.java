@@ -37,6 +37,7 @@ public final class GameClient implements WebSocket.Listener {
     private String roomMode = "quick";
     private String roomCode = "";
     private String roomMap = "";
+    private String gameMode = "ffa"; // "ffa" | "domination" -- a separate axis from roomMode above
 
     public boolean isConnected() {
         return connected;
@@ -66,10 +67,16 @@ public final class GameClient implements WebSocket.Listener {
 
     /** As above; {@code map} is the map a new room is created with (ignored when joining an existing room). */
     public void connect(String url, String playerName, String mode, String code, String map) {
+        connect(url, playerName, mode, code, map, "ffa");
+    }
+
+    /** As above; {@code gameMode} is "ffa" (default) or "domination" -- which match type a new room runs. */
+    public void connect(String url, String playerName, String mode, String code, String map, String gameMode) {
         this.playerName = playerName;
         this.roomMode = mode;
         this.roomCode = code == null ? "" : code;
         this.roomMap = map == null ? "" : map;
+        this.gameMode = "domination".equals(gameMode) ? "domination" : "ffa";
         failed = false;
         status = "Connecting to " + url + "â¦";
         Thread t = new Thread(() -> {
@@ -149,7 +156,7 @@ public final class GameClient implements WebSocket.Listener {
         socket = webSocket;
         connected = true;
         status = "Connected";
-        send(Json.obj("type", "join", "name", playerName, "mode", roomMode, "code", roomCode, "map", roomMap));
+        send(Json.obj("type", "join", "name", playerName, "mode", roomMode, "code", roomCode, "map", roomMap, "gameMode", gameMode));
         webSocket.request(1);
     }
 

@@ -24,7 +24,7 @@ import { spawnTracer, spawnImpactSparks, spawnMuzzleSmoke, updateVfx } from "./j
 import { WEAPONS, KNIFE_INDEX } from "./js/weapons.js";
 import { hazardTexture } from "./js/textures.js";
 import { playGunshot, playReloadSound, playMeleeSwing, playHitTick, resumeAudio } from "./js/audio.js";
-import { bulletBlockers, addBox, buildWorld, clearWorld, portalBeams } from "./js/world.js";
+import { bulletBlockers, addBox, buildWorld, clearWorld, portalBeams, dominationZoneMeshes } from "./js/world.js";
 import {
   targets, placeTarget, randomArenaPosition, randomTargetHp, randomTargetMotion, randomTargetSize, createPracticeTargets,
   clearPracticeTargets
@@ -37,7 +37,7 @@ import { connect, disconnect, isConnected, sendMessage, startKeepAlive } from ".
 import { finishLoading } from "./js/assets.js";
 import {
   showHitMarker, setScopeVisible, setAdsCrosshairVisible, setRedDotVisible, setCrosshairHidden, setCrosshairGap, clearAimUi,
-  setDeathOverlay, showBanner, hideBanner, setStatus, renderScoreboard, renderHealth, renderWeapon, renderAmmo,
+  setDeathOverlay, showBanner, hideBanner, setStatus, renderScoreboard, renderTeamScore, renderHealth, renderWeapon, renderAmmo,
   renderTrainingScore, setRoomCode
 } from "./js/hud.js";
 
@@ -107,22 +107,49 @@ function selectWeapon(idx) {
 // ================================================================
 // Networking
 // ================================================================
-const remotePlayers = new Map(); // id -> { group, targetPos, targetYaw, name, kills, alive }
+const remotePlayers = new Map(); // id -> { group, targetPos, targetYaw, name, kills, alive, team }
 let myId = null;
 let killLimit = 10;
 let myKills = 0;
 
+// Domination (see also hud.js's renderTeamScore/renderZones): "ffa" everywhere outside a Domination
+// room, set from welcome.gameMode. myTeam/teamScores/zones are likewise FFA-inert (-1 / zeroed / []).
+let pvpMode = "ffa"; // "ffa" | "domination" -- distinct from the local-only gameMode ("pvp"/"training") below
+let myTeam = -1;
+let teamScores = { teamA: 0, teamB: 0 };
+let zones = []; // [{id, owner, progress, contested}] from the last zoneUpdate
+const TEAM_COLORS = [
+  { armor: 0x3b6fa8, trim: 0x15335c }, // team 0
+  { armor: 0xc97a1f, trim: 0x7a4a12 }  // team 1
+];
+const ZONE_COLORS = [0x3b6fa8, 0xc97a1f]; // same hues as TEAM_COLORS, for the in-world control point discs
+const ZONE_NEUTRAL_COLOR = 0x999999;
+
+/** Recolors each control point's disc mesh (world.js) to match the last zoneUpdate -- neutral gray,
+ * or its owner's team color, blended toward white while contested so a fight over it reads visually. */
+function updateZoneMeshes() {
+  for (const z of zones) {
+    const mesh = dominationZoneMeshes.get(z.id);
+    if (!mesh) continue;
+    const color = z.owner === 0 || z.owner === 1 ? ZONE_COLORS[z.owner] : ZONE_NEUTRAL_COLOR;
+    mesh.material.color.setHex(color);
+    mesh.material.opacity = z.contested ? 0.85 : 0.55;
+  }
+}
+
 const MAX_HP = 100;
 let myHp = MAX_HP;
 
-function ensureRemotePlayer(id, name) {
+function ensureRemotePlayer(id, name, team = -1) {
   let rp = remotePlayers.get(id);
   if (!rp) {
-    const { group, leftArm, rightArm, leftLeg, rightLeg } = createPlayerModel();
+    const colors = TEAM_COLORS[team] || {};
+    const { group, leftArm, rightArm, leftLeg, rightLeg } = createPlayerModel(colors.armor, colors.trim);
     scene.add(group);
     rp = {
       group, leftArm, rightArm, leftLeg, rightLeg,
       targetPos: new THREE.Vector3(0, 1.7, 0), targetYaw: 0, name: name || ("Player" + id), kills: 0, alive: true,
+      team,
       // Locomotion animation (see animateRemotePlayer): a smoothed horizontal speed estimate and
       // yaw turn rate (derived from how fast the eased position/rotation above actually move,
       // since the server only reports position, not velocity), and an accumulating walk-cycle
@@ -155,9 +182,13 @@ function handleServerMessage(msg) {
       useMap(msg.map || "arena");
       myId = msg.id;
       killLimit = msg.killLimit;
+      pvpMode = msg.gameMode || "ffa";
+      myTeam = typeof msg.team === "number" ? msg.team : -1;
+      teamScores = { teamA: 0, teamB: 0 };
+      zones = [];
       if (msg.pos) teleportLocalPlayer(msg.pos);
       for (const p of msg.players) {
-        const rp = ensureRemotePlayer(p.id, p.name);
+        const rp = ensureRemotePlayer(p.id, p.name, typeof p.team === "number" ? p.team : -1);
         rp.kills = p.kills;
         rp.targetPos.set(p.pos[0], p.pos[1] - EYE_OFFSET, p.pos[2]);
         rp.group.position.copy(rp.targetPos);
@@ -179,7 +210,14 @@ function handleServerMessage(msg) {
       break;
     }
     case "playerJoined": {
-      if (msg.id !== myId) ensureRemotePlayer(msg.id, msg.name);
+      if (msg.id !== myId) ensureRemotePlayer(msg.id, msg.name, typeof msg.team === "number" ? msg.team : -1);
+      updateHud();
+      break;
+    }
+    case "zoneUpdate": {
+      zones = msg.zones || [];
+      teamScores = msg.scores || teamScores;
+      updateZoneMeshes();
       updateHud();
       break;
     }
@@ -278,6 +316,11 @@ function handleServerMessage(msg) {
     case "matchReset": {
       myKills = 0;
       for (const rp of remotePlayers.values()) rp.kills = 0;
+      if (msg.mode === "domination") {
+        teamScores = { teamA: 0, teamB: 0 };
+        for (const z of zones) { z.owner = -1; z.progress = 0; z.contested = false; }
+        updateZoneMeshes();
+      }
       updateHud();
       hideBanner();
       break;
@@ -453,6 +496,10 @@ function leaveGame({ keepLoadout = false } = {}) {
   myId = null;
   killLimit = 10;
   myKills = 0;
+  pvpMode = "ffa";
+  myTeam = -1;
+  teamScores = { teamA: 0, teamB: 0 };
+  zones = [];
   myHp = MAX_HP;
   isDead = false;
   score = 0;
@@ -799,11 +846,22 @@ function teleportLocalPlayer(pos) {
 }
 
 function showMatchBanner(msg) {
+  if (msg.mode === "domination") {
+    const youWon = msg.winningTeam === myTeam;
+    const teamName = msg.winningTeam === 0 ? "Team A" : "Team B";
+    const reason = msg.reason === "timeLimit" ? "time limit" : "score limit";
+    showBanner(`${youWon ? "YOU WIN" : teamName.toUpperCase() + " WINS"}! (${reason} — ${msg.scores.teamA} to ${msg.scores.teamB})`);
+    return;
+  }
   const youWon = msg.winnerId === myId;
   showBanner(youWon ? `YOU WIN! (${msg.score} kills)` : `${msg.winnerName} WINS! (${msg.score} kills)`);
 }
 
 function updateHud() {
+  if (pvpMode === "domination") {
+    renderTeamScore({ myTeam, teamScores, zones });
+    return;
+  }
   const rows = [{ name: "You", kills: myKills }];
   for (const rp of remotePlayers.values()) rows.push({ name: rp.name, kills: rp.kills });
   rows.sort((a, b) => b.kills - a.kills);

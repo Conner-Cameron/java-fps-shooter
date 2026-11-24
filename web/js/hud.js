@@ -16,6 +16,7 @@ const killsEl = $("kills");
 const killLimitEl = $("killLimit");
 const playerCountEl = $("playerCount");
 const scoreboardEl = $("scoreboard");
+const teamScoreboardEl = $("teamScoreboard");
 const statusEl = $("status");
 const healthEl = $("health");
 const healthBarEl = $("healthBar");
@@ -98,6 +99,8 @@ export function setRoomCode(code) {
 
 // Names come from other players: build the rows with textContent, never as markup.
 export function renderScoreboard({ myKills, killLimit, playerCount, rows }) {
+  teamScoreboardEl.hidden = true;
+  scoreboardEl.hidden = false;
   killsEl.textContent = String(myKills);
   killLimitEl.textContent = String(killLimit);
   playerCountEl.textContent = String(playerCount);
@@ -105,6 +108,34 @@ export function renderScoreboard({ myKills, killLimit, playerCount, rows }) {
     ...rows.map((r) => {
       const row = document.createElement("div");
       row.textContent = `${r.name}: ${r.kills}`;
+      return row;
+    })
+  );
+}
+
+const TEAM_NAMES = ["Team A", "Team B"];
+
+/**
+ * Domination's HUD: team scores (your own team marked) plus one line per control point showing its
+ * owner/contested state and, while it's actively being captured, a rounded progress percentage.
+ * Plain text for now -- graphics owns the eventual visual pass (progress bars, team-colored icons).
+ */
+export function renderTeamScore({ myTeam, teamScores, zones }) {
+  scoreboardEl.hidden = true;
+  teamScoreboardEl.hidden = false;
+  const lines = [
+    `${TEAM_NAMES[0]}${myTeam === 0 ? " (you)" : ""}: ${Math.round(teamScores.teamA || 0)}`,
+    `${TEAM_NAMES[1]}${myTeam === 1 ? " (you)" : ""}: ${Math.round(teamScores.teamB || 0)}`,
+    ...zones.map((z) => {
+      const owner = z.owner === 0 ? TEAM_NAMES[0] : z.owner === 1 ? TEAM_NAMES[1] : "Neutral";
+      const status = z.contested ? " (contested)" : z.progress > 0 ? ` (capturing ${Math.round(z.progress * 100)}%)` : "";
+      return `${z.id}: ${owner}${status}`;
+    })
+  ];
+  teamScoreboardEl.replaceChildren(
+    ...lines.map((text) => {
+      const row = document.createElement("div");
+      row.textContent = text;
       return row;
     })
   );

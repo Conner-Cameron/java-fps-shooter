@@ -17,14 +17,20 @@ function armorAoMap() {
   return c;
 }
 
-export function createPlayerModel() {
+/**
+ * `armorColor`/`trimColor` default to the original neutral FFA tint; PvP callers in a team mode pass
+ * the local or remote player's actual team color instead (see game.js's TEAM_COLORS). Each call still
+ * gets its own fresh material instances (as before), so this is just parameterizing the existing
+ * per-player materials, not introducing any new sharing/aliasing.
+ */
+export function createPlayerModel(armorColor = 0x8fa0b3, trimColor = 0x1e1f22) {
   const group = new THREE.Group();
   const armorMat = new THREE.MeshStandardMaterial({
-    color: 0x8fa0b3, map: tiledClone(metalTexture, 1, 1), normalMap: tiledClone(metalNormal, 1, 1),
+    color: armorColor, map: tiledClone(metalTexture, 1, 1), normalMap: tiledClone(metalNormal, 1, 1),
     roughnessMap: tiledClone(metalArm, 1, 1), aoMap: armorAoMap(), roughness: 1, metalness: 0
   });
   const trimMat = new THREE.MeshStandardMaterial({
-    color: 0x1e1f22, map: tiledClone(metalTexture, 1, 1), normalMap: tiledClone(metalNormal, 1, 1),
+    color: trimColor, map: tiledClone(metalTexture, 1, 1), normalMap: tiledClone(metalNormal, 1, 1),
     roughnessMap: tiledClone(metalArm, 1, 1), aoMap: armorAoMap(), roughness: 1, metalness: 0
   });
   // Kept flat and solidly red -- same "shoot here" readability as the desktop's EnemyModel head.

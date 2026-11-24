@@ -108,17 +108,35 @@ export function initMenus({ onLoadoutChosen, onStartPvp, onStartTraining, onResu
   };
   const selectedRoomMode = () => document.querySelector('input[name="roomMode"]:checked').value;
 
+  // Deathmatch vs. Domination -- a separate axis from roomMode (quick/create/code) above, which just
+  // says how to find/create the lobby itself. Domination is Arena-only for now (see GameServer.java's
+  // placeInRoom, which enforces this server-side regardless of what the picker below shows), so
+  // selecting it force-picks Arena and locks the map picker, same as it's dimmed for non-Create lobbies.
+  const gameModeHint = document.getElementById("pvpGameModeHint");
+  const GAME_MODE_HINTS = {
+    ffa: "First to 10 kills wins",
+    domination: "Capture and hold 3 zones to out-score the other team — Arena only"
+  };
+  const selectedGameMode = () => document.querySelector('input[name="pvpGameMode"]:checked').value;
+
   // Map choices, shown for Create Room only. The list is the same maps/index.json the world loads from.
   const mapPicker = document.getElementById("mapPicker");
   const mapChoices = document.getElementById("mapChoices");
   const mapBlurb = document.getElementById("mapBlurb");
   const blurbs = {};
   const selectedMap = () => document.querySelector('input[name="mapChoice"]:checked')?.value || "";
-  // The picker is always shown; it only applies when a room is created, so it is dimmed for the other lobbies.
+  // The picker is always shown; it only applies when a room is created, so it is dimmed for the other
+  // lobbies, and (regardless of lobby) for Domination, which forces Arena.
   const refreshMapPicker = () => {
+    const domination = selectedGameMode() === "domination";
     const creating = selectedRoomMode() === "create";
-    mapPicker.classList.toggle("disabled", !creating);
-    mapBlurb.textContent = creating ? (blurbs[selectedMap()] || "") : "Choose Create Room to pick a map";
+    if (domination) {
+      const arenaRadio = document.querySelector('input[name="mapChoice"][value="arena"]');
+      if (arenaRadio) arenaRadio.checked = true;
+    }
+    mapPicker.classList.toggle("disabled", !creating || domination);
+    mapBlurb.textContent = domination ? "Domination is Arena only for now"
+        : creating ? (blurbs[selectedMap()] || "") : "Choose Create Room to pick a map";
   };
   fetch("maps/index.json").then((r) => r.json()).then(({ maps }) => {
     maps.forEach((m, i) => {
@@ -138,6 +156,13 @@ export function initMenus({ onLoadoutChosen, onStartPvp, onStartTraining, onResu
     refreshMapPicker();
   }).catch(() => { mapBlurb.textContent = "Maps unavailable"; });
 
+  document.querySelectorAll('input[name="pvpGameMode"]').forEach((radio) => {
+    radio.addEventListener("change", () => {
+      gameModeHint.textContent = GAME_MODE_HINTS[selectedGameMode()];
+      refreshMapPicker();
+    });
+  });
+
   document.querySelectorAll('input[name="roomMode"]').forEach((radio) => {
     radio.addEventListener("change", () => {
       const mode = selectedRoomMode();
@@ -153,12 +178,13 @@ export function initMenus({ onLoadoutChosen, onStartPvp, onStartTraining, onResu
     const name = (nameInput.value || "").trim() || `Player${Math.floor(Math.random() * 1000)}`;
     const mode = selectedRoomMode();
     const code = codeInput.value.trim().toUpperCase();
+    const gameMode = selectedGameMode();
     if (mode === "code" && code.length !== 4) {
       setPvpError("Enter the 4-letter room code");
       return;
     }
     setPvpError("");
-    onStartPvp(name, { mode, code, map: mode === "create" ? selectedMap() : "" });
+    onStartPvp(name, { mode, code, map: mode === "create" ? selectedMap() : "", gameMode });
   });
   document.getElementById("startTrainingBtn").addEventListener("click", () => onStartTraining());
   document.getElementById("resumeBtn").addEventListener("click", () => onResume());

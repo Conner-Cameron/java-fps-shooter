@@ -26,6 +26,7 @@ public final class PvpSession {
         public String name;
         public int kills;
         public boolean alive = true;
+        public int team = -1; // 0/1 in Domination rooms, -1 (no team) everywhere else
         // Locomotion animation (see EnemyModel.render and interpolate() below): a smoothed
         // horizontal speed estimate and yaw turn rate (derived from how fast the eased position/yaw
         // above are actually moving, since the server only reports position, not velocity), and an
@@ -49,6 +50,18 @@ public final class PvpSession {
         void hideBanner();
     }
 
+    /** One Domination control point's last-known state, from the server's zoneUpdate. */
+    public static final class ZoneInfo {
+        public final String id;
+        public int owner; // -1 = neutral
+        public double progress;
+        public boolean contested;
+
+        ZoneInfo(String id) {
+            this.id = id;
+        }
+    }
+
     private final GameClient client;
     private final String playerName;
     public final Map<Integer, Remote> remotes = new LinkedHashMap<>();
@@ -63,6 +76,13 @@ public final class PvpSession {
     public boolean roomPublic = true;
     /** Set when the server refused the join (unknown/full room); the game returns to the setup screen. */
     public String joinError = null;
+
+    // Domination (see also Hud): "ffa" everywhere outside a Domination room, set from welcome.gameMode.
+    // myTeam/teamScoreA/teamScoreB/zones are likewise FFA-inert (-1 / 0 / 0 / empty).
+    public String gameMode = "ffa";
+    public int myTeam = -1;
+    public double teamScoreA = 0, teamScoreB = 0;
+    public final Map<String, ZoneInfo> zones = new LinkedHashMap<>();
 
     public PvpSession(GameClient client, String playerName) {
         this.client = client;
@@ -81,12 +101,17 @@ public final class PvpSession {
     }
 
     private Remote ensure(int id, String name) {
+        return ensure(id, name, -1);
+    }
+
+    private Remote ensure(int id, String name, int team) {
         Remote r = remotes.computeIfAbsent(id, k -> {
             Remote nr = new Remote();
             nr.name = "Player" + k;
             return nr;
         });
         if (name != null) r.name = name;
+        if (team >= 0) r.team = team;
         return r;
     }
 
@@ -123,6 +148,11 @@ public final class PvpSession {
             case "welcome": {
                 myId = i(msg.get("id"));
                 killLimit = (int) Json.num(msg.get("killLimit"), 10);
+                gameMode = "domination".equals(msg.get("gameMode")) ? "domination" : "ffa";
+                myTeam = (int) Json.num(msg.get("team"), -1);
+                teamScoreA = 0;
+                teamScoreB = 0;
+                zones.clear();
                 if (msg.get("room") instanceof String) roomCode = (String) msg.get("room");
                 mapId = msg.get("map") instanceof String ? (String) msg.get("map") : "arena";
                 roomPublic = !Boolean.FALSE.equals(msg.get("roomPublic"));
@@ -132,7 +162,7 @@ public final class PvpSession {
                 }
                 for (Object o : Json.list(msg.get("players"))) {
                     Map<String, Object> pl = Json.obj(o);
-                    Remote r = ensure(i(pl.get("id")), (String) pl.get("name"));
+                    Remote r = ensure(i(pl.get("id")), (String) pl.get("name"), (int) Json.num(pl.get("team"), -1));
                     r.kills = i(pl.get("kills"));
                     float[] p = pos(pl.get("pos"));
                     r.target.set(p[0], p[1] - EYE_OFFSET, p[2]);
@@ -147,7 +177,24 @@ public final class PvpSession {
                 break;
             }
             case "playerJoined": {
-                if (i(msg.get("id")) != myId) ensure(i(msg.get("id")), (String) msg.get("name"));
+                if (i(msg.get("id")) != myId) ensure(i(msg.get("id")), (String) msg.get("name"), (int) Json.num(msg.get("team"), -1));
+                break;
+            }
+            case "zoneUpdate": {
+                for (Object o : Json.list(msg.get("zones"))) {
+                    Map<String, Object> z = Json.obj(o);
+                    String id = (String) z.get("id");
+                    ZoneInfo zi = zones.computeIfAbsent(id, ZoneInfo::new);
+                    zi.owner = (int) Json.num(z.get("owner"), -1);
+                    zi.progress = Json.num(z.get("progress"), 0);
+                    zi.contested = Boolean.TRUE.equals(z.get("contested"));
+                }
+                Object scores = msg.get("scores");
+                if (scores instanceof Map) {
+                    Map<String, Object> s = Json.obj(scores);
+                    teamScoreA = Json.num(s.get("teamA"), teamScoreA);
+                    teamScoreB = Json.num(s.get("teamB"), teamScoreB);
+                }
                 break;
             }
             case "playerLeft": {
@@ -231,6 +278,16 @@ public final class PvpSession {
                 break;
             }
             case "matchOver": {
+                if ("domination".equals(msg.get("mode"))) {
+                    int winningTeam = i(msg.get("winningTeam"));
+                    boolean won = winningTeam == myTeam;
+                    String teamName = winningTeam == 0 ? "Team A" : "Team B";
+                    String reasonText = "timeLimit".equals(msg.get("reason")) ? "time limit" : "score limit";
+                    Map<String, Object> scores = msg.get("scores") instanceof Map ? Json.obj(msg.get("scores")) : Map.of();
+                    hooks.banner((won ? "YOU WIN" : teamName.toUpperCase() + " WINS") + "! (" + reasonText + " — "
+                            + (int) Json.num(scores.get("teamA"), 0) + " to " + (int) Json.num(scores.get("teamB"), 0) + ")");
+                    break;
+                }
                 boolean won = i(msg.get("winnerId")) == myId;
                 int score = i(msg.get("score"));
                 hooks.banner(won ? "YOU WIN! (" + score + " kills)" : msg.get("winnerName") + " WINS! (" + score + " kills)");
@@ -239,6 +296,15 @@ public final class PvpSession {
             case "matchReset": {
                 myKills = 0;
                 for (Remote r : remotes.values()) r.kills = 0;
+                if ("domination".equals(msg.get("mode"))) {
+                    teamScoreA = 0;
+                    teamScoreB = 0;
+                    for (ZoneInfo z : zones.values()) {
+                        z.owner = -1;
+                        z.progress = 0;
+                        z.contested = false;
+                    }
+                }
                 hooks.hideBanner();
                 break;
             }
@@ -282,6 +348,23 @@ public final class PvpSession {
         rows.add(new String[]{"You", String.valueOf(myKills)});
         for (Remote r : remotes.values()) rows.add(new String[]{r.name, String.valueOf(r.kills)});
         rows.sort((a, b) -> Integer.parseInt(b[1]) - Integer.parseInt(a[1]));
+        return rows;
+    }
+
+    /**
+     * Domination HUD rows: team scores (your own team marked) plus one line per control point
+     * showing its owner/contested state. Plain text, same shape as the web client's renderTeamScore --
+     * graphics owns the eventual visual pass.
+     */
+    public List<String> teamScoreboard() {
+        java.util.ArrayList<String> rows = new java.util.ArrayList<>();
+        rows.add("Team A" + (myTeam == 0 ? " (you)" : "") + ": " + Math.round(teamScoreA));
+        rows.add("Team B" + (myTeam == 1 ? " (you)" : "") + ": " + Math.round(teamScoreB));
+        for (ZoneInfo z : zones.values()) {
+            String owner = z.owner == 0 ? "Team A" : z.owner == 1 ? "Team B" : "Neutral";
+            String status = z.contested ? " (contested)" : z.progress > 0 ? " (capturing " + Math.round(z.progress * 100) + "%)" : "";
+            rows.add(z.id + ": " + owner + status);
+        }
         return rows;
     }
 }

@@ -53,7 +53,9 @@ export function disconnect() {
 
 /**
  * Opens the connection and joins under `playerName`.
- * `room` is { mode: "quick" | "create" | "code", code } -- which lobby to end up in.
+ * `room` is { mode: "quick" | "create" | "code", code, map, gameMode } -- which lobby to end up in.
+ * `gameMode` is "ffa" (default, if omitted) or "domination"; it's a separate axis from `mode`
+ * (which just says how to find/create the room itself).
  * onMessage(msg) gets every parsed server message; onStatus(text) gets
  * connection problems ("Disconnected from server", "Connection error").
  */
@@ -61,7 +63,10 @@ export function connect(playerName, room, onMessage, onStatus) {
   ws = new WebSocket(wsUrl());
   ws.onopen = () => {
     connected = true;
-    sendMessage({ type: "join", name: playerName, mode: room.mode, code: room.code || "", map: room.map || "" });
+    sendMessage({
+      type: "join", name: playerName, mode: room.mode, code: room.code || "", map: room.map || "",
+      gameMode: room.gameMode || "ffa"
+    });
   };
   ws.onclose = () => {
     connected = false;

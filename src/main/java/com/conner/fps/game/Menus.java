@@ -32,6 +32,7 @@ public final class Menus {
         public String roomMode = "quick"; // "quick" | "create" | "code"
         public String roomCode = "";
         public String map = "";        // the map a created room is played on ("" = the server default)
+        public String gameMode = "ffa"; // "ffa" | "domination" -- a separate axis from roomMode above
     }
 
     /** Screen-space rectangle (top-left origin) where a weapon preview should be rendered. */
@@ -57,8 +58,10 @@ public final class Menus {
     private String server;
     private static final String ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     private static final String[] ROOM_MODES = {"quick", "create", "code"};
+    private static final String[] PVP_GAME_MODES = {"ffa", "domination"};
     private int focusedField = 0; // 0 = name, 1 = server, 2 = room code
     private int roomMode = 0;     // index into ROOM_MODES
+    private int pvpGameMode = 0;  // index into PVP_GAME_MODES
     private int mapIndex = 0;     // index into MapData.catalog() for a room created here
     private String roomCode = "";
     private String roomError = "";
@@ -79,6 +82,11 @@ public final class Menus {
 
     public Screen screen() {
         return screen;
+    }
+
+    /** Test hook: the map a Create Room would use right now (reflects the Domination lock -- see PVP_SETUP). */
+    public String selectedMapIdForTest() {
+        return MapData.catalog().get(mapIndex)[0];
     }
 
     public void show(Screen s) {
@@ -161,9 +169,38 @@ public final class Menus {
                 break;
             }
             case PVP_SETUP: {
-                ui.textCentered(fonts.title, "PvP Deathmatch", cx, h / 2f - 170, 1, 1, 1, 1);
-                controlsText(ui, fonts, cx, h / 2f - 108, "first to 10 kills wins the lobby");
-                float m = h / 2f;
+                boolean domination = pvpGameMode == 1;
+                ui.textCentered(fonts.title, domination ? "Domination" : "PvP Deathmatch", cx, h / 2f - 170, 1, 1, 1, 1);
+                controlsText(ui, fonts, cx, h / 2f - 108,
+                        domination ? "capture and hold 3 zones to out-score the other team" : "first to 10 kills wins the lobby");
+
+                // Deathmatch / Domination toggle -- a separate axis from the lobby-mode row below (which
+                // just says how to find/create the room itself). Domination is Arena-only for now, same
+                // as the web client's pvpSetup screen (see screens.js) -- selecting it forces the map row
+                // below to Arena and dims it, same visual treatment as it already gets outside Create Room.
+                {
+                    String[] gmLabels = {"Deathmatch", "Domination"};
+                    float gw = 140, ggap = 8, gx = cx - (2 * gw + ggap) / 2f, gy = h / 2f - 62;
+                    for (int i = 0; i < 2; i++) {
+                        float x = gx + i * (gw + ggap);
+                        boolean sel = pvpGameMode == i;
+                        boolean hover = inside(cursorX, cursorY, x, gy, gw, 30);
+                        if (sel) ui.rect(x, gy, gw, 30, YELLOW[0], YELLOW[1], YELLOW[2], 1f);
+                        else ui.rect(x, gy, gw, 30, hover ? 0.25f : 0.05f, hover ? 0.25f : 0.05f, hover ? 0.28f : 0.06f, 0.85f);
+                        float tc = sel ? 0.10f : 1f;
+                        ui.text(fonts.small, gmLabels[i], x + (gw - fonts.small.width(gmLabels[i])) / 2f, gy + (30 - fonts.small.lineHeight) / 2f, tc, sel ? 0.08f : 1f, sel ? 0f : 1f, 1);
+                        if (hover && click) {
+                            pvpGameMode = i;
+                            if (i == 1) {
+                                for (int mi = 0; mi < MapData.catalog().size(); mi++) {
+                                    if ("arena".equals(MapData.catalog().get(mi)[0])) mapIndex = mi;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                float m = h / 2f + 36f;
                 textField(ui, fonts, "Your name", name, cx - 140, m - 44, 280, 34, focusedField == 0, cursorX, cursorY, click, 0);
                 textField(ui, fonts, "Server", server, cx - 140, m, 280, 34, focusedField == 1, cursorX, cursorY, click, 1);
 
@@ -190,16 +227,17 @@ public final class Menus {
                 } else if (focusedField == 2) {
                     focusedField = 0;
                 }
-                    // Map row: always shown; only live for Create Room (the map a created room is played on)
+                    // Map row: always shown; only live for Create Room (the map a created room is played on),
+                    // and never live for Domination, which is Arena-only and keeps mapIndex forced there.
                 boolean creating = roomMode == 1;
-                float da = creating ? 1f : 0.35f;
+                float da = (creating && !domination) ? 1f : 0.35f;
                     List<String[]> maps = MapData.catalog();
                     float mbw = 130, mgap = 8, mbx = cx - (maps.size() * mbw + (maps.size() - 1) * mgap) / 2f;
                     for (int i = 0; i < maps.size(); i++) {
                         float x = mbx + i * (mbw + mgap);
                         String label = maps.get(i)[1];
                         boolean sel = mapIndex == i;
-                        boolean hover = creating && inside(cursorX, cursorY, x, py, mbw, 30);
+                        boolean hover = creating && !domination && inside(cursorX, cursorY, x, py, mbw, 30);
                         if (sel) ui.rect(x, py, mbw, 30, YELLOW[0], YELLOW[1], YELLOW[2], da);
                         else ui.rect(x, py, mbw, 30, hover ? 0.25f : 0.05f, hover ? 0.25f : 0.05f, hover ? 0.28f : 0.06f, 0.85f * da);
                         float tc = sel ? 0.10f : 1f;
@@ -222,6 +260,7 @@ public final class Menus {
                         action.roomMode = ROOM_MODES[roomMode];
                         action.roomCode = roomMode == 2 ? roomCode : "";
                         action.map = roomMode == 1 ? MapData.catalog().get(mapIndex)[0] : "";
+                        action.gameMode = PVP_GAME_MODES[pvpGameMode];
                     }
                 }
                 String msg = hint != null && !hint.isEmpty() ? hint : roomError;

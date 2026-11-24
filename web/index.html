@@ -28,7 +28,7 @@
     line-height: 1.5;
   }
 
-  #scoreboard {
+  #scoreboard, #teamScoreboard {
     position: fixed;
     top: 16px;
     right: 16px;
@@ -309,10 +309,10 @@
     text-align: center;
   }
 
-  #roomModes { display: flex; justify-content: center; gap: 8px; margin-top: 16px; }
-  #roomModes label { cursor: pointer; }
-  #roomModes input { position: absolute; opacity: 0; pointer-events: none; }
-  #roomModes span {
+  #roomModes, #pvpGameModes { display: flex; justify-content: center; gap: 8px; margin-top: 16px; }
+  #roomModes label, #pvpGameModes label { cursor: pointer; }
+  #roomModes input, #pvpGameModes input { position: absolute; opacity: 0; pointer-events: none; }
+  #roomModes span, #pvpGameModes span {
     display: block;
     padding: 7px 14px;
     font-size: 14px;
@@ -321,8 +321,8 @@
     background: rgba(255,255,255,0.12);
     border: 1px solid transparent;
   }
-  #roomModes input:checked + span { background: #e6c34a; color: #1a1400; }
-  #roomModes input:focus-visible + span { border-color: #fff; }
+  #roomModes input:checked + span, #pvpGameModes input:checked + span { background: #e6c34a; color: #1a1400; }
+  #roomModes input:focus-visible + span, #pvpGameModes input:focus-visible + span { border-color: #fff; }
   #mapChoices { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 12px; }
   #mapChoices label { cursor: pointer; }
   #mapChoices input { position: absolute; opacity: 0; pointer-events: none; }
@@ -450,6 +450,7 @@
   Practice score: <span id="score">0</span>
 </div>
 <div id="scoreboard"></div>
+<div id="teamScoreboard" hidden></div>
 <div id="status"></div>
 
 <div id="healthPanel" hidden>
@@ -529,6 +530,11 @@
     <p><strong>W A S D</strong> move &nbsp;•&nbsp; <strong>Mouse</strong> look &nbsp;•&nbsp; <strong>Space</strong> jump &nbsp;•&nbsp; <strong>Shift</strong> sprint</p>
     <p><strong>Click</strong> to shoot &nbsp;•&nbsp; <strong>right-click</strong> to aim down sights &nbsp;•&nbsp; <strong>scroll</strong> to pull your knife &nbsp;•&nbsp; first to <strong>10 kills</strong> wins the lobby</p>
     <input id="nameInput" type="text" maxlength="16" placeholder="Your name" />
+    <div id="pvpGameModes" role="radiogroup" aria-label="Match type">
+      <label><input type="radio" name="pvpGameMode" value="ffa" checked /><span>Deathmatch</span></label>
+      <label><input type="radio" name="pvpGameMode" value="domination" /><span>Domination</span></label>
+    </div>
+    <div id="pvpGameModeHint" class="hint">First to 10 kills wins</div>
     <div id="roomModes" role="radiogroup" aria-label="Lobby">
       <label><input type="radio" name="roomMode" value="quick" checked /><span>Quick Play</span></label>
       <label><input type="radio" name="roomMode" value="create" /><span>Create Room</span></label>

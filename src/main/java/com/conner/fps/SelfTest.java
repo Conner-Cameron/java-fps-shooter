@@ -5,7 +5,9 @@ import com.conner.fps.engine.Input;
 import com.conner.fps.engine.Screenshot;
 import com.conner.fps.game.Menus;
 import com.conner.fps.game.Practice;
+import com.conner.fps.game.PvpSession;
 import com.conner.fps.net.GameClient;
+import com.conner.fps.render.EnemyModel;
 import com.conner.fps.world.World;
 import org.joml.Vector3f;
 
@@ -23,7 +25,7 @@ import static org.lwjgl.glfw.GLFW.*;
  * Scripted end-to-end scenarios that drive the real client the way a player
  * would (mouse clicks on menu buttons, held keys, scroll wheel, aiming at
  * targets), assert on the resulting game state, and save screenshots of what
- * is on screen. Run with {@code --selftest training|pvp --out DIR}.
+ * is on screen. Run with {@code --selftest training|pvp|domination|climb|ramps --out DIR}.
  */
 public final class SelfTest implements Game.ScriptHook {
     private interface Step {
@@ -207,6 +209,7 @@ public final class SelfTest implements Game.ScriptHook {
     private void build() {
         outDir.mkdirs();
         if (scenario.equals("pvp")) buildPvp();
+        else if (scenario.equals("domination")) buildDomination();
         else if (scenario.equals("climb")) buildClimb();
         else if (scenario.equals("ramps")) buildRamps();
         else buildTraining();
@@ -634,6 +637,92 @@ public final class SelfTest implements Game.ScriptHook {
                 () -> game().menuScreenForTest() == Menus.Screen.PVP_SETUP && game().menuHintForTest().contains("No room") && game().pvp() == null, 10.0);
         sec(0.3);
         shot("09_pvp_join_refused");
+    }
+
+    /**
+     * Exercises the Domination mode end to end against the real server: the menu toggle that locks
+     * the map picker to Arena, a real join carrying team/gameMode state, the server's zone/score
+     * broadcast loop (via synthetic injection -- the same mechanism buildPvp() uses for damage/kill/
+     * respawn), team-colored rendering, and the Domination-shaped matchOver/matchReset. Deliberately
+     * mirrors buildPvp()'s shape (observer creates the room, DeskBot joins by code) so the two stay
+     * easy to compare.
+     */
+    private void buildDomination() {
+        Game g0 = null;
+        menuFlowToLoadout(g0, "pvp");
+        pickCard(g0, 0, Menus.Screen.PVP_SETUP);
+        wait(2);
+        // The Deathmatch/Domination toggle sits directly above the name/server fields -- see
+        // Menus.java's PVP_SETUP case (gy = h/2f - 62, two 140px-wide buttons centered on cx).
+        click(g0, 714, 313);
+        wait(2);
+        verify("the Domination toggle locks the map picker to Arena", () -> "arena".equals(game().menus().selectedMapIdForTest()), null);
+        shot("10_domination_setup");
+
+        act(() -> Input.typed.append("DeskBot"));
+        wait(2);
+        act(() -> {
+            observer = new GameClient();
+            observer.connect(server, "Observer", "create", "", "", "domination");
+        });
+        until("the observer creates a private Domination room", () -> observerRoom() != null, 20.0);
+        act(() -> game().startPvp("DeskBot", server, "code", observerRoom, "domination"));
+        until("PvP connects and the server welcomes us", () -> game().pvp() != null && game().pvp().myId >= 0, 10.0);
+        sec(0.5);
+        verify("welcome carries gameMode=domination and a real team", () -> "domination".equals(game().pvp().gameMode) && game().pvp().myTeam >= 0,
+                "gameMode " + (game().pvp() == null ? null : game().pvp().gameMode) + " team " + (game().pvp() == null ? null : game().pvp().myTeam));
+        // Team spawn regions (web/map.json's domination.teamSpawns): teamA x[-17,-10] z[0,8], teamB x[10,17] z[0,8].
+        verify("the assigned spawn falls inside our own team's spawn region", () -> {
+            Vector3f p = game().player().position;
+            return game().pvp().myTeam == 0 ? (p.x >= -17 && p.x <= -10 && p.z >= 0 && p.z <= 8)
+                    : (p.x >= 10 && p.x <= 17 && p.z >= 0 && p.z <= 8);
+        }, null);
+        shot("11_domination_spawn");
+
+        // --- the server's real capture tick (NOT synthetic injection -- zoneUpdate is a periodic 1Hz
+        // broadcast from the live server, so injecting a fake one here would race against the real
+        // one and flip-flop; standing in a zone and waiting for the real broadcast tests tickDomination()
+        // end to end instead of just the client's message handling). Also: the server's movement
+        // validation (see GameServer.java's handleState/validateMove) rejects an instant teleport as an
+        // impossible move, unlike local-only tests (buildRamps etc.) -- this has to actually walk there.
+        // "mid" (c=[0,1.0,-7], r=3.0 in map.json's domination section) is outside both team spawn
+        // regions and the static observer's spawn, so DeskBot capturing it alone is unambiguous.
+        final Vector3f midZone = new Vector3f(0f, 1.7f, -7f);
+        act(() -> { aimAt(game(), midZone); key(GLFW_KEY_W, true); key(GLFW_KEY_LEFT_SHIFT, true); });
+        until("walked close enough to the mid zone to capture it",
+                () -> game().player().position.distance(midZone) < 2.5f, 15.0);
+        act(() -> { key(GLFW_KEY_W, false); key(GLFW_KEY_LEFT_SHIFT, false); });
+        until("standing in the mid zone starts capturing it for our team",
+                () -> {
+                    PvpSession.ZoneInfo mid = game().pvp().zones.get("mid");
+                    return mid != null && mid.progress > 0 && !mid.contested;
+                }, 5.0);
+        shot("12_domination_zones");
+
+        // --- a teammate joining gets a team and a distinct color from it (see EnemyModel.TEAM_ARMOR_COLOR)
+        act(() -> inject("{\"type\":\"playerJoined\",\"id\":77,\"name\":\"Ally\",\"team\":" + game().pvp().myTeam + "}"));
+        sec(0.2);
+        verify("a joining player's team is stored", () -> game().pvp().remotes.get(77).team == game().pvp().myTeam, null);
+        verify("Domination team colors are distinct from the neutral FFA tint and from each other",
+                () -> !java.util.Arrays.equals(EnemyModel.TEAM_ARMOR_COLOR[0], EnemyModel.ARMOR_COLOR)
+                        && !java.util.Arrays.equals(EnemyModel.TEAM_ARMOR_COLOR[0], EnemyModel.TEAM_ARMOR_COLOR[1]), null);
+
+        // --- a Domination-shaped matchOver/matchReset
+        act(() -> inject("{\"type\":\"matchOver\",\"mode\":\"domination\",\"winningTeam\":0,\"reason\":\"scoreLimit\",\"scores\":{\"teamA\":200,\"teamB\":140}}"));
+        sec(0.3);
+        shot("13_domination_banner");
+        act(() -> inject("{\"type\":\"matchReset\",\"mode\":\"domination\"}"));
+        verify("domination match reset clears team scores and zone ownership",
+                () -> game().pvp().teamScoreA == 0 && game().pvp().teamScoreB == 0 && game().pvp().zones.get("mid").owner == -1
+                        && !game().pvp().zones.get("mid").contested, null);
+
+        // --- leaving returns to mode select, same as FFA
+        act(() -> game().pauseForTest());
+        wait(3);
+        click(null, 640, 381);
+        wait(3);
+        verify("Leave Game drops the Domination match and returns to mode select",
+                () -> gameState().equals("MENU") && game().pvp() == null && game().menus().screen() == Menus.Screen.MODE, null);
     }
 
     private String observerRoom;

@@ -23,6 +23,7 @@ public final class Hud {
         public String status = "";
         public String roomCode = "";           // PvP room, shown next to the counters
         public List<String[]> scoreboard = List.of();
+        public boolean domination;             // true: scoreboard rows are team-score/zone lines, not name/kills pairs
         public float hipSpreadPixels;          // half-gap of the hip-fire crosshair
         public boolean aiming, adsDot, redDot, scoped;
         public float hitMarkerAge = 99f;       // seconds since the last hit (marker shows for HIT_MARKER_TIME)
@@ -51,17 +52,20 @@ public final class Hud {
         }
         drawHitMarker(ui, d, cx, cy);
 
-        // top-left: mode counters
+        // top-left: mode counters (Domination drops the kill limit -- kills still count towards stats, but
+        // don't decide the match -- and shows just kills + players, same info as FFA minus what's irrelevant)
         String top = d.pvp
-                ? "Kills: " + d.kills + " / " + d.killLimit + "   •   Players: " + d.playerCount + (d.roomCode.isEmpty() ? "" : "   •   Room: " + d.roomCode)
+                ? (d.domination ? "Kills: " + d.kills : "Kills: " + d.kills + " / " + d.killLimit)
+                        + "   •   Players: " + d.playerCount + (d.roomCode.isEmpty() ? "" : "   •   Room: " + d.roomCode)
                 : "Practice score: " + d.score;
         ui.textShadow(font18, top, 16, 16, 1, 1, 1, 1);
 
-        // top-right: scoreboard
+        // top-right: scoreboard (FFA: "name: kills" pairs; Domination: pre-formatted team score/zone lines)
         if (d.pvp) {
             float y = 16;
             for (String[] row : d.scoreboard) {
-                ui.textRight(font15, row[0] + ": " + row[1], w - 16, y, 1, 1, 1, 1);
+                String text = d.domination ? row[0] : row[0] + ": " + row[1];
+                ui.textRight(font15, text, w - 16, y, 1, 1, 1, 1);
                 y += 20;
             }
         }

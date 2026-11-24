@@ -18,6 +18,7 @@ export const portals = []; // {x, y, z, r, to}, eye-height like spawn/respawn po
 export const climbables = []; // {minX, maxX, minZ, maxZ, topY, centerX, centerZ, durationMs} -- see collision.js's climbableAt()
 export const portalBeams = []; // the glowing columns, animated (a slow spin) each frame in game.js's tick()
 export const treeZones = []; // {x, z} of each tree: its leaf canopy is wider than its trunk, which the bullet boxes miss (see practice.js)
+export const dominationZoneMeshes = new Map(); // control point id -> disc mesh, recolored live by game.js from zoneUpdate
 // Everything the map builds lives under one group, so a different map can be swapped in (see clearWorld).
 export const worldRoot = new THREE.Group();
 scene.add(worldRoot);
@@ -385,6 +386,25 @@ export function buildWorld(MAP) {
 
   (MAP.portals || []).forEach((p) => addPortal(p));
 
+  // Domination control points: a bare flat disc per point, neutral gray until game.js recolors it
+  // from the server's zoneUpdate (see hud.js/game.js). No-op (empty map) on a map with no
+  // "domination" section, or outside Domination matches. Graphics owns the eventual visual pass
+  // (progress ring, team-colored glow, etc.) -- this is deliberately minimal so there's something
+  // for a self-test screenshot to show capturing, not a finished look.
+  const dom = MAP.domination;
+  if (dom && dom.controlPoints) {
+    dom.controlPoints.forEach((cp) => {
+      const disc = new THREE.Mesh(
+        new THREE.CircleGeometry(cp.r, 24),
+        new THREE.MeshBasicMaterial({ color: 0x999999, transparent: true, opacity: 0.55, side: THREE.DoubleSide })
+      );
+      disc.rotation.x = -Math.PI / 2;
+      disc.position.set(cp.c[0], cp.c[1] + 0.03, cp.c[2]); // just above the ground, avoids z-fighting
+      worldRoot.add(disc);
+      dominationZoneMeshes.set(cp.id, disc);
+    });
+  }
+
   // Shadows: everything opaque casts and receives; transparent things (window glass, the portal
   // beam) are excluded from casting -- an opaque shadow from something see-through looks wrong.
   worldRoot.traverse((obj) => {
@@ -404,6 +424,7 @@ export function clearWorld() {
     });
   }
   treeZones.length = 0;
+  dominationZoneMeshes.clear();
   for (const list of [collidables, solidBoxes, bulletBlockers, portals, climbables, portalBeams, rampColliders]) {
     list.length = 0;
   }
