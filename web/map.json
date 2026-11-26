@@ -172,14 +172,15 @@
   ],
 
   "domination": {
+    "_comment": "Re-placed by the graphics pass against Arena's real geometry (see world.js's control-point block). homeA/homeB sit at the mouths of each team's own flank (west rock lane / east catwalk-tower approach) -- closer to that team's own spawn than to mid or to the enemy home -- and mid sits in the open south mouth of the walled chokepoint corridor (x wall faces at x=-1.15/+1.15, solid from z=-2.5 to -11.8), not wedged inside the 2.3m-wide corridor itself, so it's reachable in a straight line from both spawns without colliding with the corridor walls. All control-point y is 0 (Arena's flat ground, c top at y=0) -- world.js's beacon anchors directly off it, no floating-disc offset. Team spawn rects are clear of all three capture circles and of every nearby solid (climb pillars, rocks, the tower) with >=1m margin; see SelfTest.java's buildDomination() for the coordinates this is contractually tied to.",
     "controlPoints": [
-      {"id":"homeA","name":"Home A","c":[-9,1.0,-12],"r":3.5},
-      {"id":"mid","name":"Mid","c":[0,1.0,-7],"r":3.0},
-      {"id":"homeB","name":"Home B","c":[24,1.0,-8],"r":3.5}
+      {"id":"homeA","name":"Home A","c":[-9,0,-5],"r":3.2},
+      {"id":"mid","name":"Mid","c":[0,0,-1.5],"r":2.5},
+      {"id":"homeB","name":"Home B","c":[9,0,-5],"r":3.2}
     ],
     "teamSpawns": {
-      "teamA": {"xMin":-17,"xMax":-10,"zMin":0,"zMax":8},
-      "teamB": {"xMin":10,"xMax":17,"zMin":0,"zMax":8}
+      "teamA": {"xMin":-19,"xMax":-14,"zMin":1,"zMax":9},
+      "teamB": {"xMin":14,"xMax":19,"zMin":1,"zMax":9}
     }
   }
 }

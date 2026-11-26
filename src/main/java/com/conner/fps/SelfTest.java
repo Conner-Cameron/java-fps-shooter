@@ -671,11 +671,12 @@ public final class SelfTest implements Game.ScriptHook {
         sec(0.5);
         verify("welcome carries gameMode=domination and a real team", () -> "domination".equals(game().pvp().gameMode) && game().pvp().myTeam >= 0,
                 "gameMode " + (game().pvp() == null ? null : game().pvp().gameMode) + " team " + (game().pvp() == null ? null : game().pvp().myTeam));
-        // Team spawn regions (web/map.json's domination.teamSpawns): teamA x[-17,-10] z[0,8], teamB x[10,17] z[0,8].
+        // Team spawn regions (web/map.json's domination.teamSpawns, re-placed by the graphics pass
+        // against Arena's real geometry): teamA x[-19,-14] z[1,9], teamB x[14,19] z[1,9].
         verify("the assigned spawn falls inside our own team's spawn region", () -> {
             Vector3f p = game().player().position;
-            return game().pvp().myTeam == 0 ? (p.x >= -17 && p.x <= -10 && p.z >= 0 && p.z <= 8)
-                    : (p.x >= 10 && p.x <= 17 && p.z >= 0 && p.z <= 8);
+            return game().pvp().myTeam == 0 ? (p.x >= -19 && p.x <= -14 && p.z >= 1 && p.z <= 9)
+                    : (p.x >= 14 && p.x <= 19 && p.z >= 1 && p.z <= 9);
         }, null);
         shot("11_domination_spawn");
 
@@ -685,12 +686,16 @@ public final class SelfTest implements Game.ScriptHook {
         // end to end instead of just the client's message handling). Also: the server's movement
         // validation (see GameServer.java's handleState/validateMove) rejects an instant teleport as an
         // impossible move, unlike local-only tests (buildRamps etc.) -- this has to actually walk there.
-        // "mid" (c=[0,1.0,-7], r=3.0 in map.json's domination section) is outside both team spawn
-        // regions and the static observer's spawn, so DeskBot capturing it alone is unambiguous.
-        final Vector3f midZone = new Vector3f(0f, 1.7f, -7f);
+        // "mid" (c=[0,0,-1.5], r=2.5 in map.json's domination section) sits in the open south mouth of
+        // the chokepoint corridor -- outside both team spawn regions and the static observer's spawn,
+        // so DeskBot capturing it alone is unambiguous -- and, critically, south of where the corridor's
+        // walls actually start (z=-2.5), so a straight-line walk from either spawn reaches it without
+        // colliding with those walls first (see map.json's domination._comment for the geometry this
+        // placement is keyed off).
+        final Vector3f midZone = new Vector3f(0f, 1.7f, -1.5f);
         act(() -> { aimAt(game(), midZone); key(GLFW_KEY_W, true); key(GLFW_KEY_LEFT_SHIFT, true); });
         until("walked close enough to the mid zone to capture it",
-                () -> game().player().position.distance(midZone) < 2.5f, 15.0);
+                () -> game().player().position.distance(midZone) < 1.5f, 15.0);
         act(() -> { key(GLFW_KEY_W, false); key(GLFW_KEY_LEFT_SHIFT, false); });
         until("standing in the mid zone starts capturing it for our team",
                 () -> {

@@ -63,14 +63,36 @@ public class GameServer {
     private static final int SPAWN_ATTEMPTS = 20;
 
     // ---- Domination tuning (balance owns these values) ----
-    // Contested zones (both teams present) are paused -- no progress gained or lost -- rather than
-    // decaying or reversing; a simple default core picked so there was something to self-test against.
-    // Swap the body of tickDomination()'s "contested" branch if balance wants decay/reversal instead.
-    private static final double CAPTURE_RATE_PER_SEC = 1.0 / 8.0; // 8s to flip an uncontested zone
+    // CAPTURE_RATE_PER_SEC is the SOLO baseline: one player alone in a neutral/enemy zone flips it in
+    // 1/CAPTURE_RATE_PER_SEC seconds (8s). Actual capture/erosion speed is this baseline times
+    // headcountMultiplier(n) -- see tickDomination() -- so grouping up to push a point is clearly
+    // rewarded (up to 2.5x at 4 players) without letting a full team zerg flip a point almost instantly.
+    private static final double CAPTURE_RATE_PER_SEC = 1.0 / 8.0; // 8s to flip an uncontested zone, solo
     private static final double SCORE_PER_SEC_PER_ZONE = 1.0;     // each owned zone adds this to its team/sec
-    private static final double DOMINATION_SCORE_LIMIT = 200;
-    private static final long DOMINATION_MATCH_TIME_MS = 10 * 60 * 1000; // 10 minutes
-    private static final long SPAWN_PROTECTION_MS = 1500; // applies on every spawn/respawn, FFA included
+
+    // Contested zones (both teams present) now decay the current owner's hold back toward NEUTRAL
+    // (at the same rate a capture would happen, scaled by the attacking side's headcount) instead of
+    // simply freezing. A flat pause meant a defender could plant one body on an already-owned point
+    // and completely nullify any attacker for free, forever, with zero risk -- decay means every
+    // second of a contest actually costs the defender something, so a brief poke-and-leave still does
+    // lasting (if recoverable) damage and holding a point has to be actively defended, not just
+    // visited. A zone that's still neutral when both teams show up stays paused either way -- there's
+    // no "grip" to erode yet, and letting it half-flip toward whichever side merely has more warm
+    // bodies there would reward zerging a contested-but-unclaimed point instead of actually fighting
+    // for it. See tickDomination()'s "contested" branch.
+    // DOMINATION_SCORE_LIMIT pacing, at SCORE_PER_SEC_PER_ZONE=1/zone/sec (holding N zones scores N/sec,
+    // flat/linear -- see checkDominationWin): a team that sustains a 2-of-3-zone lead the whole match
+    // (the realistic "clearly ahead" case, not a total 3-0 stomp) scores at 2/sec, so 400/2 = 200s
+    // (~3.3 min) to the cap -- a solid single-match length, not a blowout-fast minute and not a slog.
+    // A clean 3-zone stomp scores at 3/sec: 400/3 ~= 133s (~2.2 min), clearly faster than the 2-zone
+    // case without needing a separate "hold all 3" bonus multiplier on top of the already-linear sum --
+    // the old limit of 200 made the 2-zone case only 100s (1.7 min), too fast to call a "match."
+    // DOMINATION_MATCH_TIME_MS is the backstop for a genuine stalemate (zones mostly contested/neutral,
+    // nobody sustaining a lead) -- 8 min comfortably covers that without the hard cap on a well-matched
+    // game running so long it drags; almost every real match ends via DOMINATION_SCORE_LIMIT well before it.
+    private static final double DOMINATION_SCORE_LIMIT = 400;
+    private static final long DOMINATION_MATCH_TIME_MS = 8 * 60 * 1000; // 8 minutes: backstop for a genuine stalemate
+    private static final long SPAWN_PROTECTION_MS = 2000; // Domination respawns only -- see placeInRoom/handleShoot
 
     // ---------------------------------------------------------- shared map
     // Loaded once at startup from web/map.json -- the very same file the
@@ -543,14 +565,33 @@ public class GameServer {
             if ("domination".equals(room.gameMode)) assignTeam(room, p);
             p.room = room;
             p.setPos(randomSpawn(room, p), true);
-            p.spawnProtectedUntilMs = System.currentTimeMillis() + SPAWN_PROTECTION_MS;
+            // Spawn protection is Domination-only: FFA never had it before this mode existed, and
+            // giving every FFA spawn free immunity would mute the fast, risk-everything spawn trades
+            // that mode was built around. Domination needs it because respawns land you back in (or
+            // near) your team's spawn region, which can end up close to a contested control point --
+            // without a beat of immunity a respawn can walk straight into a point-blank re-kill before
+            // even getting a frame to react.
+            if ("domination".equals(room.gameMode)) p.spawnProtectedUntilMs = System.currentTimeMillis() + SPAWN_PROTECTION_MS;
             p.syncPendingSinceMs = System.currentTimeMillis();
             room.players.put(p.id, p);
             return null;
         }
     }
 
-    /** Assigns the newly-joining player to whichever team currently has fewer players (ties -> team 0). */
+    /**
+     * Assigns the newly-joining player to whichever team currently has fewer players (ties -> team 0).
+     *
+     * Deliberately left this simple for v1 (no join-time team choice, no mid-match rebalancing):
+     * the player never picks their team, so there's no way to deliberately stack the stronger side by
+     * choice -- the server always places a new body on whichever side is behind. The only imbalance
+     * that can exist is a departure mid-match (e.g. 4v4 -> 4v3 after a disconnect), and with
+     * MAX_PLAYERS_PER_ROOM capping a room at 8 total, that's at most a 1-body gap -- a minor,
+     * self-healing skew (the next joiner lands on the short side) rather than something that needs
+     * forced mid-match team-switching. Forcibly moving an existing player to the other team mid-fight
+     * would be more disruptive than the 1-body gap it fixes: it snaps their spawn, their team color,
+     * and who's allowed to shoot them, all while a match is in progress. Revisit this if room sizes
+     * grow past 8 and a 1-body gap stops being the worst case.
+     */
     private static void assignTeam(Room room, Player p) {
         int countA = 0, countB = 0;
         for (Player other : room.players.values()) {
@@ -1421,7 +1462,9 @@ public class GameServer {
             victim.syncPendingSinceMs = System.currentTimeMillis();
             victim.hp = MAX_HP;
             victim.alive = true;
-            victim.spawnProtectedUntilMs = System.currentTimeMillis() + SPAWN_PROTECTION_MS;
+            // Domination-only, same reasoning as the initial-join spawn above -- FFA respawns stay
+            // unprotected, matching its pre-Domination behavior.
+            if ("domination".equals(room.gameMode)) victim.spawnProtectedUntilMs = System.currentTimeMillis() + SPAWN_PROTECTION_MS;
             victim.reloading = false;
             victim.ammo = fullMagazines();
             // Broadcast to everyone (not just the victim) as its own "respawn" message
@@ -1448,25 +1491,42 @@ public class GameServer {
             if (!"domination".equals(room.gameMode) || room.matchEnded) continue;
 
             for (ZoneState z : room.zones) {
-                boolean teamAPresent = false, teamBPresent = false;
+                int countA = 0, countB = 0;
                 for (Player p : room.players.values()) {
                     if (!p.alive || p.room != room) continue;
                     double dx = p.pos[0] - z.def.c[0], dz = p.pos[2] - z.def.c[2];
                     if (dx * dx + dz * dz > z.def.r * z.def.r) continue;
-                    if (p.team == 0) teamAPresent = true;
-                    else if (p.team == 1) teamBPresent = true;
+                    if (p.team == 0) countA++;
+                    else if (p.team == 1) countB++;
                 }
+                boolean teamAPresent = countA > 0, teamBPresent = countB > 0;
 
                 z.contested = teamAPresent && teamBPresent;
                 if (z.contested) {
-                    continue; // paused: no progress gained or lost while both teams are present
+                    // Both teams are here. If nobody owns this zone yet, there's no "grip" to erode
+                    // and no fair way to award half-progress to whoever merely outnumbers the other
+                    // side right now -- stay paused, same as before. If it IS owned, the attacking
+                    // side (the team that isn't the owner) erodes the owner's hold at the normal
+                    // capture rate, scaled by their own headcount -- so a contest that lingers (or
+                    // that the defender can't win outright) genuinely costs the owner progress
+                    // instead of being a free, risk-free pause.
+                    if (z.owner >= 0) {
+                        int attackerCount = z.owner == 0 ? countB : countA;
+                        z.progress -= CAPTURE_RATE_PER_SEC * headcountMultiplier(attackerCount);
+                        if (z.progress <= -1.0) {
+                            z.progress = 0;
+                            z.owner = -1; // broken back to neutral -- the attacker still has to come back alone to claim it
+                        }
+                    }
+                    continue;
                 }
                 int present = teamAPresent ? 0 : (teamBPresent ? 1 : -1);
                 if (present < 0 || present == z.owner) {
                     z.progress = 0; // empty, or already owned by the only team there -- nothing to capture
                     continue;
                 }
-                z.progress += CAPTURE_RATE_PER_SEC;
+                int presentCount = present == 0 ? countA : countB;
+                z.progress += CAPTURE_RATE_PER_SEC * headcountMultiplier(presentCount);
                 if (z.progress >= 1.0) {
                     z.progress = 0;
                     z.owner = present;
@@ -1480,6 +1540,17 @@ public class GameServer {
             broadcastZoneUpdate(room);
             checkDominationWin(room);
         }
+    }
+
+    /**
+     * Capture/erosion speed multiplier from how many of the capturing (or attacking) team's players
+     * are standing in the zone right now: diminishing returns, capped at 2.5x so a full 4-stack can't
+     * flip or break a point near-instantly, but grouping up to push or defend a point is still clearly
+     * faster than going it alone. 1 -> 1.0x, 2 -> 1.5x, 3 -> 2.0x, 4+ -> 2.5x.
+     */
+    private static double headcountMultiplier(int presentCount) {
+        if (presentCount <= 1) return 1.0;
+        return Math.min(1.0 + 0.5 * (presentCount - 1), 2.5);
     }
 
     private static void broadcastZoneUpdate(Room room) {

@@ -17,6 +17,14 @@ function armorAoMap() {
   return c;
 }
 
+/** A brightened tint of `hex` (toward white by `amount`) -- used for the chest badge below so
+ * Domination's team colors get a third, higher-contrast tone without adding a new parameter. */
+function brighten(hex, amount = 0.55) {
+  const r = (hex >> 16) & 0xff, g = (hex >> 8) & 0xff, b = hex & 0xff;
+  const lerp = (c) => Math.round(c + (255 - c) * amount);
+  return (lerp(r) << 16) | (lerp(g) << 8) | lerp(b);
+}
+
 /**
  * `armorColor`/`trimColor` default to the original neutral FFA tint; PvP callers in a team mode pass
  * the local or remote player's actual team color instead (see game.js's TEAM_COLORS). Each call still
@@ -32,6 +40,12 @@ export function createPlayerModel(armorColor = 0x8fa0b3, trimColor = 0x1e1f22) {
   const trimMat = new THREE.MeshStandardMaterial({
     color: trimColor, map: tiledClone(metalTexture, 1, 1), normalMap: tiledClone(metalNormal, 1, 1),
     roughnessMap: tiledClone(metalArm, 1, 1), aoMap: armorAoMap(), roughness: 1, metalness: 0
+  });
+  // Chest badge: a brightened tint of armorColor (see brighten()) -- a third, higher-contrast tone
+  // so Domination's team colors read at a glance and at range, on top of the base armor/trim tint.
+  const badgeMat = new THREE.MeshStandardMaterial({
+    color: brighten(armorColor), map: tiledClone(metalTexture, 1, 1), normalMap: tiledClone(metalNormal, 1, 1),
+    roughnessMap: tiledClone(metalArm, 1, 1), aoMap: armorAoMap(), roughness: 0.8, metalness: 0.1
   });
   // Kept flat and solidly red -- same "shoot here" readability as the desktop's EnemyModel head.
   const headMat = new THREE.MeshLambertMaterial({ color: 0xe82626 });
@@ -51,6 +65,7 @@ export function createPlayerModel(armorColor = 0x8fa0b3, trimColor = 0x1e1f22) {
   part(trimMat, 0, -0.1, 0, 0.62, 0.1, 0.36);
   part(trimMat, -0.4, 0.52, 0, 0.2, 0.16, 0.38);
   part(trimMat, 0.4, 0.52, 0, 0.2, 0.16, 0.38);
+  part(badgeMat, 0, 0.3, 0.175, 0.18, 0.1, 0.04);
 
   // Legs + boots, pivoting at the hip (where the leg used to be a static box) so they can swing.
   const HIP_Y = -0.15;

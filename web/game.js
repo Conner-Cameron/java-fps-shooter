@@ -24,7 +24,10 @@ import { spawnTracer, spawnImpactSparks, spawnMuzzleSmoke, updateVfx } from "./j
 import { WEAPONS, KNIFE_INDEX } from "./js/weapons.js";
 import { hazardTexture } from "./js/textures.js";
 import { playGunshot, playReloadSound, playMeleeSwing, playHitTick, resumeAudio } from "./js/audio.js";
-import { bulletBlockers, addBox, buildWorld, clearWorld, portalBeams, dominationZoneMeshes } from "./js/world.js";
+import {
+  bulletBlockers, addBox, buildWorld, clearWorld, portalBeams, dominationZoneMeshes, dominationBeacons,
+  buildDominationBeacons, clearDominationBeacons
+} from "./js/world.js";
 import {
   targets, placeTarget, randomArenaPosition, randomTargetHp, randomTargetMotion, randomTargetSize, createPracticeTargets,
   clearPracticeTargets
@@ -125,15 +128,27 @@ const TEAM_COLORS = [
 const ZONE_COLORS = [0x3b6fa8, 0xc97a1f]; // same hues as TEAM_COLORS, for the in-world control point discs
 const ZONE_NEUTRAL_COLOR = 0x999999;
 
-/** Recolors each control point's disc mesh (world.js) to match the last zoneUpdate -- neutral gray,
- * or its owner's team color, blended toward white while contested so a fight over it reads visually. */
+/** Recolors each control point's beacon (world.js's pad/ring/pylon/pillar/halo) to match the last
+ * zoneUpdate -- neutral gray, or its owner's team color, pushed brighter/more opaque while contested
+ * so a fight over it reads at a glance, over cover and from across the map. */
 function updateZoneMeshes() {
   for (const z of zones) {
-    const mesh = dominationZoneMeshes.get(z.id);
-    if (!mesh) continue;
+    const beacon = dominationZoneMeshes.get(z.id);
+    if (!beacon) continue;
     const color = z.owner === 0 || z.owner === 1 ? ZONE_COLORS[z.owner] : ZONE_NEUTRAL_COLOR;
-    mesh.material.color.setHex(color);
-    mesh.material.opacity = z.contested ? 0.85 : 0.55;
+    const contested = !!z.contested;
+    beacon.contested = contested; // read by tick()'s per-frame pulse below
+    beacon.pad.material.color.setHex(color);
+    beacon.pad.material.opacity = contested ? 0.3 : 0.18;
+    beacon.ring.material.color.setHex(color);
+    beacon.ring.material.opacity = contested ? 1 : 0.8;
+    beacon.pylon.material.color.setHex(color);
+    beacon.pylon.material.emissive.setHex(color);
+    beacon.pylon.material.emissiveIntensity = contested ? 1.2 : 0.6;
+    beacon.pillar.material.color.setHex(color);
+    beacon.pillar.material.opacity = contested ? 0.3 : 0.14;
+    beacon.halo.material.color.setHex(color);
+    beacon.halo.material.opacity = contested ? 1 : 0.65;
   }
 }
 
@@ -186,6 +201,10 @@ function handleServerMessage(msg) {
       myTeam = typeof msg.team === "number" ? msg.team : -1;
       teamScores = { teamA: 0, teamB: 0 };
       zones = [];
+      // Beacons are mode-gated here, not map-gated in world.js -- Arena (the only map with a
+      // "domination" section) is also FFA's map, which must never show them.
+      clearDominationBeacons();
+      if (pvpMode === "domination") buildDominationBeacons(mapFiles[mapId]);
       if (msg.pos) teleportLocalPlayer(msg.pos);
       for (const p of msg.players) {
         const rp = ensureRemotePlayer(p.id, p.name, typeof p.team === "number" ? p.team : -1);
@@ -485,6 +504,7 @@ document.addEventListener("pointerlockchange", () => {
 function leaveGame({ keepLoadout = false } = {}) {
   disconnect();
   useMap("arena");
+  clearDominationBeacons(); // no-op if the match we're leaving wasn't Domination
   setRoomCode(null);
   for (const id of [...remotePlayers.keys()]) removeRemotePlayer(id);
   clearPracticeTargets();
@@ -925,6 +945,18 @@ function tick(now) {
   aiming = rightMouseHeld && !WEAPONS[currentWeapon].melee && !reloading;
 
   for (const beam of portalBeams) beam.rotation.y += dt * 0.6;
+
+  // Domination beacons: the pylon's facets catch the light as it spins (faster while contested --
+  // a visible "this point is hot" cue on top of updateZoneMeshes()'s color/opacity), and the light
+  // pillar breathes between two opacities so a fight over the point reads even at a glance.
+  for (const b of dominationBeacons) {
+    b.pylon.rotation.y += dt * (b.contested ? 1.6 : 0.5);
+    if (b.contested) {
+      const pulse = 0.5 + 0.5 * Math.sin(now * 0.006);
+      b.pillar.material.opacity = 0.22 + pulse * 0.22;
+      b.halo.material.opacity = 0.75 + pulse * 0.25;
+    }
+  }
 
   for (const t of targets) {
     if (t.flashUntil && now >= t.flashUntil) {

@@ -18,7 +18,8 @@ export const portals = []; // {x, y, z, r, to}, eye-height like spawn/respawn po
 export const climbables = []; // {minX, maxX, minZ, maxZ, topY, centerX, centerZ, durationMs} -- see collision.js's climbableAt()
 export const portalBeams = []; // the glowing columns, animated (a slow spin) each frame in game.js's tick()
 export const treeZones = []; // {x, z} of each tree: its leaf canopy is wider than its trunk, which the bullet boxes miss (see practice.js)
-export const dominationZoneMeshes = new Map(); // control point id -> disc mesh, recolored live by game.js from zoneUpdate
+export const dominationZoneMeshes = new Map(); // control point id -> beacon record {pad, ring, pylon, pillar, halo, contested}, recolored live by game.js from zoneUpdate
+export const dominationBeacons = []; // the same beacon records, flattened to a list for game.js's tick() to spin/pulse each frame
 // Everything the map builds lives under one group, so a different map can be swapped in (see clearWorld).
 export const worldRoot = new THREE.Group();
 scene.add(worldRoot);
@@ -273,6 +274,108 @@ function addPortal(p) {
   portals.push({ x: p.c[0], y: p.c[1], z: p.c[2], r: p.r, to: p.to });
 }
 
+// ---- Domination control points: a pylon-and-light-pillar beacon per point, built neutral gray and
+// recolored live by game.js's updateZoneMeshes() from the server's zoneUpdate broadcast. Purely
+// visual/client-side -- the server only ever sees cp.c[0]/cp.c[2] (2D capture-radius check) and never
+// this geometry, so nothing here touches the wire protocol. cp.c[1] is the point's ground height
+// (0 everywhere on Arena's flat terrain); every mesh is anchored off that directly, not eye height.
+const ZONE_NEUTRAL = 0x999999;
+
+/** Builds the pylon/ring/light-pillar beacon for every control point in `MAP.domination` (no-op if
+ * the map has no such section). Deliberately NOT called from buildWorld() -- Arena is shared by
+ * FFA and Aim Training too, and beacons sized/placed for Domination's capture radii have no
+ * business appearing in those modes. game.js calls this itself, only once it knows from the
+ * server's `welcome.gameMode` that the current match actually IS Domination -- see its
+ * handleServerMessage() and leaveGame(). */
+export function buildDominationBeacons(MAP) {
+  const dom = MAP && MAP.domination;
+  if (!dom || !dom.controlPoints) return;
+  dom.controlPoints.forEach((cp) => addControlPointBeacon(cp));
+}
+
+/** Removes whatever buildDominationBeacons() last built, independent of a full buildWorld()/
+ * clearWorld() cycle -- so leaving a Domination match (or getting a non-Domination `welcome`)
+ * can drop the beacons without tearing down and rebuilding the rest of the map underneath them. */
+export function clearDominationBeacons() {
+  for (const beacon of dominationBeacons) {
+    worldRoot.remove(beacon.group);
+    beacon.group.traverse((o) => {
+      if (o.geometry) o.geometry.dispose();
+    });
+  }
+  dominationZoneMeshes.clear();
+  dominationBeacons.length = 0;
+}
+
+function addControlPointBeacon(cp) {
+  const [cx, groundY, cz] = cp.c;
+  const group = new THREE.Group();
+  group.position.set(cx, groundY, cz);
+  worldRoot.add(group);
+
+  // Ground pad: a soft tinted fill across the whole capture radius -- low opacity so the ground
+  // texture still reads through it; this is "you're standing in the zone," not the zone's edge.
+  const pad = new THREE.Mesh(
+    new THREE.CircleGeometry(cp.r, 32),
+    new THREE.MeshBasicMaterial({ color: ZONE_NEUTRAL, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false })
+  );
+  pad.rotation.x = -Math.PI / 2;
+  pad.position.y = 0.03; // just above the ground, avoids z-fighting
+  group.add(pad);
+
+  // Rim ring: a crisp bright line right at the capture boundary -- the part that actually reads
+  // "this is the edge of the zone" at a glance, instead of a flat disc blending into the ground.
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(cp.r * 0.9, cp.r, 48),
+    new THREE.MeshBasicMaterial({ color: ZONE_NEUTRAL, transparent: true, opacity: 0.8, side: THREE.DoubleSide, depthWrite: false })
+  );
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.04;
+  group.add(ring);
+
+  // Beacon pylon: a faceted crystal column at the center. Its 6 flat facets catch the scene's
+  // lights unevenly as it slowly spins (see game.js's tick()), which is what actually makes the
+  // spin readable -- a smooth cylinder spinning under flat lighting would look perfectly static.
+  const pylonHeight = 1.7;
+  const pylon = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.05, 0.28, pylonHeight, 6),
+    new THREE.MeshStandardMaterial({ color: ZONE_NEUTRAL, emissive: ZONE_NEUTRAL, emissiveIntensity: 0.6, roughness: 0.3, metalness: 0.4 })
+  );
+  pylon.position.y = pylonHeight / 2;
+  pylon.castShadow = true;
+  group.add(pylon);
+
+  // Light pillar: a tall, soft additive column that reads from clear across the map, over cover
+  // and through a firefight -- color alone says who owns the point, opacity/pulse says it's hot.
+  const pillarHeight = 16;
+  const pillar = new THREE.Mesh(
+    new THREE.CylinderGeometry(cp.r * 0.16, cp.r * 0.16, pillarHeight, 16, 1, true),
+    new THREE.MeshBasicMaterial({
+      color: ZONE_NEUTRAL, transparent: true, opacity: 0.14, side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending, depthWrite: false
+    })
+  );
+  pillar.position.y = pillarHeight / 2;
+  group.add(pillar);
+
+  // Halo: a thin ring hovering around the pylon -- static geometry, but its color/opacity still
+  // carries the owner/contested state, same as everything else here.
+  const halo = new THREE.Mesh(
+    new THREE.TorusGeometry(cp.r * 0.4, 0.035, 8, 32),
+    new THREE.MeshBasicMaterial({
+      color: ZONE_NEUTRAL, transparent: true, opacity: 0.7, side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending, depthWrite: false
+    })
+  );
+  halo.rotation.x = Math.PI / 2;
+  halo.position.y = 1.15;
+  group.add(halo);
+
+  const beacon = { group, pad, ring, pylon, pillar, halo, contested: false };
+  dominationZoneMeshes.set(cp.id, beacon);
+  dominationBeacons.push(beacon);
+}
+
 // General start/end ramp builder: position it at the segment's midpoint
 // and orient it with lookAt so the math works for any direction/slope
 // without hand-computing rotation angles. Appends this segment's (already
@@ -386,24 +489,8 @@ export function buildWorld(MAP) {
 
   (MAP.portals || []).forEach((p) => addPortal(p));
 
-  // Domination control points: a bare flat disc per point, neutral gray until game.js recolors it
-  // from the server's zoneUpdate (see hud.js/game.js). No-op (empty map) on a map with no
-  // "domination" section, or outside Domination matches. Graphics owns the eventual visual pass
-  // (progress ring, team-colored glow, etc.) -- this is deliberately minimal so there's something
-  // for a self-test screenshot to show capturing, not a finished look.
-  const dom = MAP.domination;
-  if (dom && dom.controlPoints) {
-    dom.controlPoints.forEach((cp) => {
-      const disc = new THREE.Mesh(
-        new THREE.CircleGeometry(cp.r, 24),
-        new THREE.MeshBasicMaterial({ color: 0x999999, transparent: true, opacity: 0.55, side: THREE.DoubleSide })
-      );
-      disc.rotation.x = -Math.PI / 2;
-      disc.position.set(cp.c[0], cp.c[1] + 0.03, cp.c[2]); // just above the ground, avoids z-fighting
-      worldRoot.add(disc);
-      dominationZoneMeshes.set(cp.id, disc);
-    });
-  }
+  // Domination's control-point beacons are NOT built here -- see buildDominationBeacons() below.
+  // Arena (this map) is shared by FFA and Aim Training, which must never show them.
 
   // Shadows: everything opaque casts and receives; transparent things (window glass, the portal
   // beam) are excluded from casting -- an opaque shadow from something see-through looks wrong.
@@ -425,7 +512,7 @@ export function clearWorld() {
   }
   treeZones.length = 0;
   dominationZoneMeshes.clear();
-  for (const list of [collidables, solidBoxes, bulletBlockers, portals, climbables, portalBeams, rampColliders]) {
+  for (const list of [collidables, solidBoxes, bulletBlockers, portals, climbables, portalBeams, rampColliders, dominationBeacons]) {
     list.length = 0;
   }
 }

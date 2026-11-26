@@ -42,6 +42,13 @@ public final class EnemyModel {
     private EnemyModel() {
     }
 
+    /** A brightened tint of {@code c} (toward white by 55%) -- mirrors the web client's
+     * playerModel.js brighten(), used for the chest badge below so Domination's team colors get a
+     * third, higher-contrast tone without adding a new parameter to render(). */
+    private static float[] accentOf(float[] c) {
+        return new float[]{c[0] + (1f - c[0]) * 0.55f, c[1] + (1f - c[1]) * 0.55f, c[2] + (1f - c[2]) * 0.55f};
+    }
+
     /**
      * @param surfaceShader the PBR surface shader (surface_fragment.glsl); the body (armor + trim)
      *                      now draws through it with armorNormal/armorArm bound, same treatment as
@@ -83,6 +90,10 @@ public final class EnemyModel {
         // Shoulder plates
         drawPart(surfaceShader, cubeMesh, base, -0.4f, 0.52f, 0f, 0.2f, 0.16f, 0.38f, trimColor);
         drawPart(surfaceShader, cubeMesh, base, 0.4f, 0.52f, 0f, 0.2f, 0.16f, 0.38f, trimColor);
+
+        // Chest badge: a brightened tint of armorColor (see accentOf()) -- a third, higher-contrast
+        // tone so Domination's team colors read at a glance and at range.
+        drawPart(surfaceShader, cubeMesh, base, 0f, 0.3f, 0.175f, 0.18f, 0.1f, 0.03f, accentOf(armorColor));
 
         // Legs + boots, swinging about the hip, opposite phase from the matching-side arm
         drawLeg(surfaceShader, cubeMesh, base, -0.15f, -legSwing, armorColor, trimColor);
