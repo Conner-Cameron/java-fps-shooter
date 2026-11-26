@@ -54,12 +54,15 @@ sun.position.set(10, 20, 10);
 sun.castShadow = true;
 // 1024 (not 2048): a 4x reduction in shadow-depth-pass raster + sampling cost. At this arena's scale
 // (shadow camera covers a 70x70 area, see below) 1024 still reads as crisp; 2048 was spending a lot
-// of fill-rate on precision nothing in a fast-paced shooter needs to notice.
-sun.shadow.mapSize.set(1024, 1024);
-sun.shadow.camera.left = -35;
-sun.shadow.camera.right = 35;
-sun.shadow.camera.top = 35;
-sun.shadow.camera.bottom = -35;
+// of fill-rate on precision nothing in a fast-paced shooter needs to notice. ?shadowmap=N overrides
+// this for A/B comparison (see the real-hardware shadow-cost findings in the perf report).
+const shadowMapSize = __diag.has("shadowmap") ? Number(__diag.get("shadowmap")) : 1024;
+sun.shadow.mapSize.set(shadowMapSize, shadowMapSize);
+const shadowExtent = __diag.has("shadowext") ? Number(__diag.get("shadowext")) : 35;
+sun.shadow.camera.left = -shadowExtent;
+sun.shadow.camera.right = shadowExtent;
+sun.shadow.camera.top = shadowExtent;
+sun.shadow.camera.bottom = -shadowExtent;
 sun.shadow.camera.near = 1;
 sun.shadow.camera.far = 80;
 sun.shadow.bias = -0.0015;

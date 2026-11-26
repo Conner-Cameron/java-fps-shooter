@@ -147,9 +147,16 @@ function addGround(box) {
 }
 
 // ---- Distant mountain ring -- breaks the "floating in a void" look ----
+// Real-hardware profiling (see the perf report) found the per-draw-call cost of 16 individually
+// authored cone meshes was measurable even though each is cheap geometry -- every one of them is
+// also a separate pipeline/texture-binding state change (same "rock" PBR set, but each call built
+// its own material instance). Baking each cone's position/rotation into its own copy of the
+// geometry and merging them into one mesh (same technique as the PBR box batching and ramps below)
+// turns that into a single draw call with a single shared material, same look, same per-vertex UVs.
 function addMountains() {
   const count = 16;
   const radius = 78;
+  const geometries = [];
   for (let i = 0; i < count; i++) {
     const angle = (i / count) * Math.PI * 2;
     const dist = radius + ((i * 37) % 17) - 8;
@@ -158,12 +165,19 @@ function addMountains() {
     const h = 20 + ((i * 53) % 20);
     const r = 10 + ((i * 29) % 8);
     const sides = 5 + (i % 3);
-    const mat = pbrMaterial("rock", 0x8a94aa, r / 3, h / 3);
-    const mesh = new THREE.Mesh(copyUv1(new THREE.ConeGeometry(r, h, sides)), mat);
-    mesh.position.set(x, h / 2 - 2, z);
-    mesh.rotation.y = i * 0.7;
-    worldRoot.add(mesh);
+    const geo = copyUv1(new THREE.ConeGeometry(r, h, sides));
+    const transform = new THREE.Object3D();
+    transform.position.set(x, h / 2 - 2, z);
+    transform.rotation.y = i * 0.7;
+    transform.updateMatrix();
+    geo.applyMatrix4(transform.matrix);
+    geometries.push(geo);
   }
+  // One shared repeat for the whole merged ring (the old per-cone r/3,h/3 tiling varied slightly by
+  // each cone's own size) -- at this distance, faded by fog, the difference isn't visible, and a
+  // fixed 6x6 sits in the middle of the old per-cone range.
+  const mesh = new THREE.Mesh(mergeGeometries(geometries, false), pbrMaterial("rock", 0x8a94aa, 6, 6));
+  worldRoot.add(mesh);
 }
 
 // ---- Scattered trees and rocks for foreground detail ----
@@ -224,6 +238,11 @@ function addTree(x, z) {
     pbrMaterial("bark", 0xffffff, 1, 2)
   );
   trunk.position.y = 0.8;
+  // A 0.15-0.22 radius trunk's shadow is a thin sliver nobody would notice missing in a
+  // fast-paced shooter -- see the shadowCaster opt-out below (real-hardware profiling found each
+  // extra shadow-depth draw call across 10 trees + 5 rocks measurable, same per-draw-call cost
+  // that justified merging the mountain ring above).
+  trunk.userData.noShadowCast = true;
   group.add(trunk);
   addCanopy(group, Math.round(x * 100) * 1000 + Math.round(z * 100));
   group.position.set(x, 0, z);
@@ -240,6 +259,7 @@ function addRock(x, z, scale) {
   );
   rock.position.set(x, 0.3 * scale, z);
   rock.rotation.set(scale * 1.3, scale * 2.1, 0);
+  rock.userData.noShadowCast = true; // see the trunk comment in addTree -- same small-object opt-out
   worldRoot.add(rock);
   bulletBlockers.push(rock);
 }
@@ -494,9 +514,12 @@ export function buildWorld(MAP) {
 
   // Shadows: everything opaque casts and receives; transparent things (window glass, the portal
   // beam) are excluded from casting -- an opaque shadow from something see-through looks wrong.
+  // userData.noShadowCast (tree trunks, rocks -- see addTree/addRock) opts small decorative meshes
+  // out of the shadow depth pass too: each is still a full extra draw call in that pass for a
+  // shadow sliver nobody would notice missing.
   worldRoot.traverse((obj) => {
     if (!obj.isMesh) return;
-    obj.castShadow = !(obj.material && obj.material.transparent);
+    obj.castShadow = !obj.userData.noShadowCast && !(obj.material && obj.material.transparent);
     obj.receiveShadow = true;
   });
 }

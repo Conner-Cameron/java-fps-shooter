@@ -393,6 +393,18 @@ canvas.addEventListener("wheel", (e) => {
 let yaw = -Math.PI / 2;
 let pitch = 0;
 const MOUSE_SENSITIVITY = 0.0022;
+// Caps how far a single mousemove event can turn the camera. Browsers occasionally report one
+// mousemove with a huge movementX/Y -- either a coalesced backlog of real samples dumped at once
+// after the main thread stalls (a GC pause or a long frame -- exactly what the lag reports describe),
+// or a stale-cursor artifact some browsers produce on the very first sample after a pointer lock is
+// (re)acquired. Either way the result is the same: the view snaps to a wild, unintended direction --
+// "drawn to the skybox" -- for a single frame. Clamping the raw delta before it ever reaches
+// yaw/pitch bounds the worst case to a fast-but-sane turn, without touching how normal mouse input
+// (including a deliberate fast flick, which single events rarely exceed) feels.
+const MAX_MOUSE_DELTA_PX = 150;
+// The very first mousemove after each pointer-lock acquisition is skipped outright (see above) --
+// set whenever isLocked() flips true, cleared by the first mousemove that actually arrives.
+let justLocked = false;
 const MOVE_SPEED = 6.0;
 const DEFAULT_SPRINT_MULT = 1.6; // fallback; each weapon sets its own sprintMult (see weapons.js)
 let started = false;
@@ -487,7 +499,9 @@ document.addEventListener("pointerlockchange", () => {
     return;
   }
   setOverlayVisible(!isLocked());
-  if (!isLocked()) {
+  if (isLocked()) {
+    justLocked = true; // see MAX_MOUSE_DELTA_PX's comment -- discard this acquisition's first sample
+  } else {
     mouseHeld = false;
     // tick() keeps running (and re-deriving `aiming`) even while unlocked, so the held
     // flag itself has to be cleared here too, or re-locking would resume ADS on its own.
@@ -559,19 +573,39 @@ function leaveGame({ keepLoadout = false } = {}) {
 
 document.addEventListener("mousemove", (e) => {
   if (!isLocked()) return;
+  if (justLocked) {
+    // Discard this one sample (see MAX_MOUSE_DELTA_PX's comment) rather than clamp it -- a stale
+    // first-sample artifact is still bogus even clamped, and a real flick starting the instant you
+    // lock is rare enough that losing one sample's worth of turn is unnoticeable.
+    justLocked = false;
+    return;
+  }
   // Mouse sensitivity scales down with the current (possibly mid-zoom)
   // FOV, so the same physical mouse movement always turns the camera by
   // the same on-screen angle regardless of zoom level -- without this,
   // the sniper's scope would feel wildly twitchy at 4-5x zoom.
   const sensScale = camera.fov / BASE_FOV;
-  yaw += e.movementX * MOUSE_SENSITIVITY * sensScale;
-  pitch -= e.movementY * MOUSE_SENSITIVITY * sensScale;
+  const dx = Math.max(-MAX_MOUSE_DELTA_PX, Math.min(MAX_MOUSE_DELTA_PX, e.movementX));
+  const dy = Math.max(-MAX_MOUSE_DELTA_PX, Math.min(MAX_MOUSE_DELTA_PX, e.movementY));
+  yaw += dx * MOUSE_SENSITIVITY * sensScale;
+  pitch -= dy * MOUSE_SENSITIVITY * sensScale;
   const limit = Math.PI / 2 - 0.01;
   pitch = Math.max(-limit, Math.min(limit, pitch));
 });
 
+// Reused instead of allocating a fresh Vector3 on every call -- getForward() runs every single
+// frame from tick()'s hot path (plus once per shot/melee swing), and every caller here only ever
+// reads the result immediately (passed straight into applySpread/raycaster.set, or just its x/y/z
+// read for this frame's movement/look-at math) rather than holding onto it past that, so a shared
+// scratch vector is safe and cuts one of the GC-pressure sources real-hardware profiling flagged.
+const _forwardScratch = new THREE.Vector3();
+// Same reuse-not-reallocate reasoning as _forwardScratch, for the flatForward/right pair tick()
+// rebuilds every frame to turn look direction + WASD into a ground-plane movement vector.
+const _flatForwardScratch = new THREE.Vector3();
+const _rightScratch = new THREE.Vector3();
+const WORLD_UP = new THREE.Vector3(0, 1, 0); // never mutated -- a true shared constant, not scratch
 function getForward() {
-  return new THREE.Vector3(
+  return _forwardScratch.set(
     Math.cos(yaw) * Math.cos(pitch),
     Math.sin(pitch),
     Math.sin(yaw) * Math.cos(pitch)
@@ -913,11 +947,33 @@ let lastTime = performance.now();
 // relying on a software-rendered headless proxy, which measured very differently from real feel.
 let perfHud = null;
 let perfSamples = [];
+// Separate from the overall frame time: how much of each frame went to the movement/collision
+// code in this file's tick() versus the render (composer.render()) call, so a profiling pass can
+// tell "physics-bound" from "GPU/fragment-bound" apart without guessing -- see the two
+// performance.now() calls bracketing the physics block and renderFrame() below.
+let perfPhysicsSamples = [];
+let perfRenderSamples = [];
 if (new URLSearchParams(location.search).has("perf")) {
   perfHud = document.createElement("div");
-  perfHud.style.cssText = "position:fixed;top:4px;left:4px;z-index:99999;background:rgba(0,0,0,0.7);" +
+  // top:90px (not 4px) so this never overlaps #hud/#trainingHud/#scoreboard, which all occupy the
+  // top-left/top-right corners starting at top:16px -- a prior version of this box sat right on top
+  // of "Practice score"/"Kills: n / n" and made both unreadable in screenshots.
+  perfHud.style.cssText = "position:fixed;top:90px;left:4px;z-index:99999;background:rgba(0,0,0,0.7);" +
     "color:#0f0;font:12px monospace;padding:4px 6px;pointer-events:none;white-space:pre;";
   document.body.appendChild(perfHud);
+  // Exposed for devtools-console profiling (reading renderer.info / toggling things live) -- a
+  // screenshot of a console readout is exact; a screenshot of the HUD text is a legible-font
+  // headache on small screen crops. Only ever attached behind ?perf.
+  window.__diag = { renderer, scene, camera };
+  // renderer.info.autoReset defaults to true, which resets the calls/triangles counters at the
+  // START of every renderer.render() call -- but composer.render() (see renderFrame() in core.js)
+  // makes SEVERAL such calls per frame internally (one per active pass: RenderPass, bloom's blur
+  // passes when enabled, OutputPass), each wiping what the previous pass just recorded. Left on,
+  // this HUD's calls/tris always just showed OutputPass's own 1-draw-call fullscreen blit --
+  // meaningless as a total. Turning autoReset off and resetting it ourselves exactly once per tick
+  // (right before composer.render(), below) makes it accumulate across every internal pass instead,
+  // so what's read afterward is a genuine whole-frame total.
+  renderer.info.autoReset = false;
 }
 
 function tick(now) {
@@ -927,8 +983,6 @@ function tick(now) {
   if (perfHud) {
     perfSamples.push(dt * 1000);
     if (perfSamples.length > 60) perfSamples.shift();
-    const avgMs = perfSamples.reduce((a, b) => a + b, 0) / perfSamples.length;
-    perfHud.textContent = `fps: ${(1000 / avgMs).toFixed(0)}\nms:  ${avgMs.toFixed(1)}\ncalls: ${renderer.info.render.calls}\ntris:  ${renderer.info.render.triangles}`;
   }
 
   // Local fallback in case the server's "ammo" completion message is lost
@@ -979,6 +1033,7 @@ function tick(now) {
     shoot();
   }
 
+  const _physStart = perfHud ? performance.now() : 0;
   let moving = false;
   let sprinting = false;
   if (isLocked() && !isDead) {
@@ -1006,9 +1061,9 @@ function tick(now) {
         lastSafeZ = camera.position.z;
       }
 
-      const flatForward = new THREE.Vector3(forward.x, 0, forward.z);
+      const flatForward = _flatForwardScratch.set(forward.x, 0, forward.z);
       if (flatForward.lengthSq() > 0.0001) flatForward.normalize();
-      const right = new THREE.Vector3().crossVectors(flatForward, new THREE.Vector3(0, 1, 0));
+      const right = _rightScratch.crossVectors(flatForward, WORLD_UP);
 
       // Aiming and sprinting are mutually exclusive -- aiming always wins
       // (you can't sprint while looking down sights, standard FPS
@@ -1124,6 +1179,10 @@ function tick(now) {
       camera.position.z + forward.z
     );
   }
+  if (perfHud) {
+    perfPhysicsSamples.push(performance.now() - _physStart);
+    if (perfPhysicsSamples.length > 60) perfPhysicsSamples.shift();
+  }
 
   // Smoothly zoom the camera toward the equipped weapon's ADS FOV while
   // aiming (and back to normal when not) -- each weapon transitions at
@@ -1179,7 +1238,25 @@ function tick(now) {
   }
 
   renderWeaponIcons(dt, isScreenVisible("loadout"));
+  if (perfHud) renderer.info.reset(); // see the autoReset=false comment above
+  const _renderStart = perfHud ? performance.now() : 0;
   renderFrame();
+  if (perfHud) {
+    perfRenderSamples.push(performance.now() - _renderStart);
+    if (perfRenderSamples.length > 60) perfRenderSamples.shift();
+    const avg = (arr) => arr.reduce((a, b) => a + b, 0) / arr.length;
+    const avgMs = avg(perfSamples);
+    const avgPhys = avg(perfPhysicsSamples);
+    const avgRender = avg(perfRenderSamples);
+    const fps = 1000 / avgMs;
+    const calls = renderer.info.render.calls;
+    const tris = renderer.info.render.triangles;
+    perfHud.textContent = `fps: ${fps.toFixed(0)}\nms:  ${avgMs.toFixed(1)} (phys ${avgPhys.toFixed(1)} / render ${avgRender.toFixed(1)})\ncalls: ${calls}\ntris:  ${tris}`;
+    // Exact numbers for automated/console-driven profiling (e.g. via CDP Runtime.evaluate) --
+    // reading this is immune to screenshot/OCR legibility issues and overlapping windows, unlike
+    // the HUD text above, which is just the human-readable form of the same numbers.
+    window.__diag.stats = { fps, avgMs, avgPhys, avgRender, calls, tris };
+  }
   requestAnimationFrame(tick);
 }
 
