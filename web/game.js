@@ -1296,9 +1296,20 @@ function tick(now) {
   updateVfx(dt);
   sendStateIfDue(now);
 
+  // Remote players' rendered position/yaw ease toward the latest server-reported target rather
+  // than snapping to it every ~50ms state update -- but a bare per-FRAME lerp factor (as this was)
+  // is frame-rate dependent: at low fps each frame's gap-closing step covers much more wall-clock
+  // time than at high fps, so the SAME real-time interval closes a different fraction of the gap
+  // depending on frame rate -- e.g. at 30fps each frame only closes to 0.25, same as at 144fps,
+  // so over the same 1/30s a 30fps client has eased noticeably less of the way than a 144fps one
+  // would across the same real time. That reads as remote players moving less smoothly (jankier)
+  // at lower frame rates even though the network data behind them is identical. Converting the
+  // constant factor into an exponential decay normalized by dt keeps the same feel this was tuned
+  // at (0.25 per 1/60s frame) but makes the convergence rate frame-rate independent.
+  const remoteSmooth = 1 - Math.pow(1 - 0.25, dt * 60);
   for (const rp of remotePlayers.values()) {
-    rp.group.position.lerp(rp.targetPos, 0.25);
-    rp.group.rotation.y = lerpAngle(rp.group.rotation.y, rp.targetYaw, 0.25);
+    rp.group.position.lerp(rp.targetPos, remoteSmooth);
+    rp.group.rotation.y = lerpAngle(rp.group.rotation.y, rp.targetYaw, remoteSmooth);
     animateRemotePlayer(rp, dt);
   }
 
