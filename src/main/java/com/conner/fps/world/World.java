@@ -120,14 +120,22 @@ public final class World {
     private final List<Solid> bulletOnly = new ArrayList<>(); // trees and rocks: stop gunfire but aren't walked into
     private final List<Ramp> ramps = new ArrayList<>();
     private final List<MapData.Portal> portals = new ArrayList<>();
+    private final List<MapData.ControlPoint> controlPoints = new ArrayList<>();
     private final List<Climbable> climbables = new ArrayList<>();
     private final List<Prop> opaque = new ArrayList<>();
     private final List<Prop> translucent = new ArrayList<>();
     private final List<ShapeMesh> ownedMeshes = new ArrayList<>();
     private final List<CubeMesh> ownedCubes = new ArrayList<>();
     private final Matrix3f normalScratch = new Matrix3f();
+    private final Surface plainSurface;
+    // Reused for every control point's pad + light pillar; built unconditionally (cheap, like
+    // portalShape above) but never added to opaque/translucent -- see renderDominationZones().
+    private final ShapeMesh zoneShape;
 
     public World(MapData map, WorldTextures tex) {
+        this.plainSurface = tex.plain;
+        this.zoneShape = own(Shapes.cylinder(20, 1f, 1f));
+        controlPoints.addAll(map.controlPoints);
         CubeMesh unit = ownCube(new CubeMesh());
         ShapeMesh trunk = own(Shapes.cylinder(6, 0.15f, 0.22f));
         ShapeMesh rock = own(Shapes.rock());
@@ -296,6 +304,51 @@ public final class World {
         shader.setFloat("cutout", p.cutout);
         p.surface.bind();
         p.mesh.render();
+    }
+
+    /** This map's Domination control points (empty on every map but Arena); id order matches map.json. */
+    public List<MapData.ControlPoint> controlPoints() {
+        return controlPoints;
+    }
+
+    /**
+     * Draws a flat colored pad + light pillar at each control point -- same portal-style pad/beam
+     * shape as the teleporters above, just recolored live. {@code colors}/{@code contested} are
+     * parallel to {@link #controlPoints()} (by index), resolved by the caller from the latest
+     * zoneUpdate (see PvpSession). Call this ONLY while actually in a Domination match: control
+     * points are map data present even in FFA/Aim Training, and baking them into opaque/translucent
+     * at load time like every other prop here would leak them into every mode sharing this map --
+     * the exact bug the web client already hit and fixed once (see world.js's buildDominationBeacons).
+     */
+    public void renderDominationZones(Shader shader, float[][] colors, boolean[] contested) {
+        shader.use();
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(false);
+        plainSurface.bind();
+        for (int i = 0; i < controlPoints.size(); i++) {
+            MapData.ControlPoint cp = controlPoints.get(i);
+            float[] color = colors[i];
+            boolean hot = contested[i];
+            float feetY = cp.center[1];
+            Matrix4f pad = new Matrix4f().translate(cp.center[0], feetY + 0.03f, cp.center[2]).scale(cp.radius, 0.06f, cp.radius);
+            drawZone(shader, pad, color, hot ? 0.55f : 0.3f);
+            Matrix4f beam = new Matrix4f().translate(cp.center[0], feetY + 2.4f, cp.center[2]).scale(cp.radius * 0.5f, 5f, cp.radius * 0.5f);
+            drawZone(shader, beam, color, hot ? 0.3f : 0.14f);
+        }
+        glDepthMask(true);
+        glDisable(GL_BLEND);
+        shader.setFloat("alpha", 1f);
+    }
+
+    private void drawZone(Shader shader, Matrix4f model, float[] color, float alpha) {
+        shader.setMat4("model", model);
+        shader.setMat3("normalMatrix", model.normal(normalScratch));
+        shader.setVec2("uvScale", 1f, 1f);
+        shader.setVec3("color", color[0], color[1], color[2]);
+        shader.setFloat("alpha", alpha);
+        shader.setFloat("cutout", 0f);
+        zoneShape.render();
     }
 
     // ------------------------------------------------------------------ collision (port of web/js/collision.js)

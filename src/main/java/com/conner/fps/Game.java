@@ -546,6 +546,7 @@ public class Game implements PvpSession.Hooks {
         Matrix4f projection = new Matrix4f().perspective((float) Math.toRadians(weapons.fov), (float) w / h, 0.1f, 200f);
         setupScene(projection, player.viewMatrix(), player.position);
         world.render(surfaceShader);
+        if (pvp != null && "domination".equals(pvp.gameMode)) renderDominationZones();
         renderDynamic();
 
         // Weapon view-model: fresh depth buffer + identity view, so it draws over the world and stays anchored to the screen.
@@ -625,6 +626,23 @@ public class Game implements PvpSession.Hooks {
         pbrShader.setFloat("fogNear", 20f);
         pbrShader.setFloat("fogFar", 95f);
         sceneShader.use();
+    }
+
+    private static final float[] ZONE_NEUTRAL_COLOR = {0.6f, 0.6f, 0.6f};
+
+    /** Recolors/draws each control point from the latest zoneUpdate; see world.renderDominationZones. */
+    private void renderDominationZones() {
+        List<MapData.ControlPoint> cps = world.controlPoints();
+        if (cps.isEmpty()) return;
+        float[][] colors = new float[cps.size()][];
+        boolean[] contested = new boolean[cps.size()];
+        for (int i = 0; i < cps.size(); i++) {
+            PvpSession.ZoneInfo z = pvp.zones.get(cps.get(i).id);
+            int owner = z != null ? z.owner : -1;
+            colors[i] = owner == 0 || owner == 1 ? EnemyModel.TEAM_ARMOR_COLOR[owner] : ZONE_NEUTRAL_COLOR;
+            contested[i] = z != null && z.contested;
+        }
+        world.renderDominationZones(surfaceShader, colors, contested);
     }
 
     /** Practice blocks, remote players and hit particles. */

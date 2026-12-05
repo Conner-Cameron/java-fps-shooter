@@ -68,11 +68,26 @@ public final class MapData {
         }
     }
 
+    /** A Domination control point (map data): where it is and how big; see GameServer.java's identical shape. */
+    public static final class ControlPoint {
+        public final String id;
+        public final float[] center;
+        public final float radius;
+
+        ControlPoint(Map<String, Object> o) {
+            id = (String) o.get("id");
+            center = Json.floats(o.get("c"));
+            radius = (float) Json.num(o.get("r"), 3f);
+        }
+    }
+
     public final List<Box> boxes = new ArrayList<>();
     public final List<float[]> trees = new ArrayList<>(); // {x, z}
     public final List<float[]> rocks = new ArrayList<>(); // {x, z, scale}
     public final List<Ramp> ramps = new ArrayList<>();
     public final List<Portal> portals = new ArrayList<>();
+    // Optional, same as portals -- absent on every map except Arena (see map.json's "domination" section).
+    public final List<ControlPoint> controlPoints = new ArrayList<>();
 
     /** The arena (map.json), the map Aim Training always uses. */
     public static MapData load() {
@@ -118,6 +133,10 @@ public final class MapData {
             for (Object o : Json.list(root.get("rocks"))) m.rocks.add(Json.floats(o));
             for (Object o : Json.list(root.get("ramps"))) m.ramps.add(new Ramp(Json.obj(o)));
             for (Object o : Json.list(root.get("portals"))) m.portals.add(new Portal(Json.obj(o)));
+            if (root.get("domination") instanceof Map) {
+                Map<String, Object> dom = Json.obj(root.get("domination"));
+                for (Object o : Json.list(dom.get("controlPoints"))) m.controlPoints.add(new ControlPoint(Json.obj(o)));
+            }
             return m;
         } catch (IOException e) {
             throw new RuntimeException("Failed to read " + resource, e);

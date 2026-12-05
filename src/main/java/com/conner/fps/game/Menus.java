@@ -126,12 +126,18 @@ public final class Menus {
 
         switch (screen) {
             case MODE: {
-                ui.textCentered(fonts.title, "Conner's PVP/Aim Training", cx, h / 2f - 150, 1, 1, 1, 1);
-                ui.textCentered(fonts.body, "Choose a mode", cx, h / 2f - 92, 1, 1, 1, 0.85f);
-                if (bigButton(ui, fonts, "PvP Deathmatch", "Fight other players online — first to 10 kills wins", cx - 170, h / 2f - 50, 340, 76, cursorX, cursorY)) {
-                    if (click) { pendingMode = "pvp"; screen = Screen.LOADOUT; }
+                ui.textCentered(fonts.title, "Conner's PVP/Aim Training", cx, h / 2f - 180, 1, 1, 1, 1);
+                ui.textCentered(fonts.body, "Choose a mode", cx, h / 2f - 125, 1, 1, 1, 0.85f);
+                if (bigButton(ui, fonts, "PvP Deathmatch", "Fight other players online — first to 10 kills wins", cx - 170, h / 2f - 70, 340, 76, cursorX, cursorY)) {
+                    if (click) { pendingMode = "pvp"; pvpGameMode = 0; screen = Screen.LOADOUT; }
                 }
-                if (bigButton(ui, fonts, "Aim Training", "Private solo practice arena — no one else can join", cx - 170, h / 2f + 40, 340, 76, cursorX, cursorY)) {
+                // Domination gets its own home-screen button, same reasoning as the web client's
+                // dominationModeBtn (see screens.js): pre-selects the Deathmatch/Domination toggle on
+                // PVP_SETUP rather than making players find it a screen deeper.
+                if (bigButton(ui, fonts, "Domination", "Capture and hold 3 zones to out-score the other team — Arena only", cx - 170, h / 2f + 20, 340, 76, cursorX, cursorY)) {
+                    if (click) { pendingMode = "pvp"; pvpGameMode = 1; screen = Screen.LOADOUT; }
+                }
+                if (bigButton(ui, fonts, "Aim Training", "Private solo practice arena — no one else can join", cx - 170, h / 2f + 110, 340, 76, cursorX, cursorY)) {
                     if (click) { pendingMode = "training"; screen = Screen.LOADOUT; }
                 }
                 break;

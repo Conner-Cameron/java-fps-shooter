@@ -1,5 +1,6 @@
 package com.conner.fps.game;
 
+import com.conner.fps.engine.Input;
 import com.conner.fps.world.World;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
@@ -108,11 +109,18 @@ public final class Player {
                 (float) (Math.sin(yaw) * Math.cos(pitch))).normalize();
     }
 
-    /** Mouse look; sensitivity scales with the current (possibly zoomed) FOV so a zoomed-in scope isn't twitchy. */
+    /** Mouse look; sensitivity scales with the current (possibly zoomed) FOV so a zoomed-in scope isn't twitchy.
+     * dx/dy is the whole frame's accumulated mouse movement (see Input.mouseDeltaX's comment) -- clamped here
+     * to Input.MAX_MOUSE_DELTA_PX as a final, total-per-frame bound, on top of cursorPosCallback's own
+     * per-sample clamp, so no single call can turn the view further than one max-clamped sample would, no
+     * matter how large the raw accumulated total was (parity with the web client's own per-event-and-per-frame
+     * clamp -- see Input.MAX_MOUSE_DELTA_PX's comment). */
     public void look(double dx, double dy, float currentFov) {
+        double clampedDx = Math.max(-Input.MAX_MOUSE_DELTA_PX, Math.min(Input.MAX_MOUSE_DELTA_PX, dx));
+        double clampedDy = Math.max(-Input.MAX_MOUSE_DELTA_PX, Math.min(Input.MAX_MOUSE_DELTA_PX, dy));
         float sens = currentFov / BASE_FOV;
-        yaw += (float) dx * MOUSE_SENSITIVITY * sens;
-        pitch -= (float) dy * MOUSE_SENSITIVITY * sens;
+        yaw += (float) clampedDx * MOUSE_SENSITIVITY * sens;
+        pitch -= (float) clampedDy * MOUSE_SENSITIVITY * sens;
         float limit = (float) (Math.PI / 2 - 0.01);
         pitch = Math.max(-limit, Math.min(limit, pitch));
     }

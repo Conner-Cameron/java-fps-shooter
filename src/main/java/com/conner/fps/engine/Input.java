@@ -15,6 +15,28 @@ public final class Input {
     public static final boolean[] mouseButtons = new boolean[8];
     public static final boolean[] mousePressed = new boolean[8];
 
+    // Caps how far a single cursorPosCallback sample can move the view. Mirrors the web client's
+    // MAX_MOUSE_DELTA_PX (see web/game.js) -- the web port found that a browser occasionally
+    // reports one mousemove with a huge movementX/Y after the main thread stalls (a GC pause, or
+    // the extra collision-resolution work from sprinting into a wall while turning), snapping the
+    // view to a wild, unintended direction for a frame. GLFW reports absolute cursor position
+    // here rather than a raw delta, and this client computes dx/dy itself below, so this isn't the
+    // identical failure mode -- but an OS/driver cursor-position glitch (e.g. a warp on
+    // focus-change, or a delayed poll after any stall) could still hand this one huge (xpos -
+    // lastX), and clamping it before it ever reaches mouseDeltaX/Y bounds the same worst case the
+    // web client guards against, without touching normal-feel input at all. Also reused by
+    // Player.look() as a second, per-frame total clamp -- see mouseDeltaX's own comment for why a
+    // per-event clamp alone isn't the whole story.
+    public static final double MAX_MOUSE_DELTA_PX = 150;
+    // Accumulates every cursorPosCallback sample since the last resetMouseDelta() (Game's update()
+    // loop drains this exactly once per frame, via Player.look(), right before resetting it) --
+    // not applied to yaw/pitch directly from the callback. This already gives this client the
+    // "accumulate across however many samples arrive, apply once per frame" shape the web client's
+    // fix needed to add on purpose: no single rendered frame can apply more than one frame's worth
+    // of accumulated mouseDeltaX/Y, no matter how many GLFW callbacks fired since the last drain.
+    // Player.look() additionally clamps that per-frame total to MAX_MOUSE_DELTA_PX (see its own
+    // comment) for full parity with the web client's belt-and-suspenders per-event-and-per-frame
+    // clamp, even though the exact burst-of-small-events failure mode is web/browser-specific.
     public static double mouseDeltaX = 0;
     public static double mouseDeltaY = 0;
     public static double mouseX = 0; // window pixels, top-left origin (valid while the cursor is free)
@@ -55,8 +77,8 @@ public final class Input {
             lastY = ypos;
             firstMouse = false;
         }
-        mouseDeltaX += xpos - lastX;
-        mouseDeltaY += ypos - lastY;
+        mouseDeltaX += Math.max(-MAX_MOUSE_DELTA_PX, Math.min(MAX_MOUSE_DELTA_PX, xpos - lastX));
+        mouseDeltaY += Math.max(-MAX_MOUSE_DELTA_PX, Math.min(MAX_MOUSE_DELTA_PX, ypos - lastY));
         lastX = xpos;
         lastY = ypos;
     }

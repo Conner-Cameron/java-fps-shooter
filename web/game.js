@@ -405,6 +405,19 @@ const MAX_MOUSE_DELTA_PX = 150;
 // The very first mousemove after each pointer-lock acquisition is skipped outright (see above) --
 // set whenever isLocked() flips true, cleared by the first mousemove that actually arrives.
 let justLocked = false;
+// mousemove only ACCUMULATES into these -- it never writes yaw/pitch directly. tick() drains them
+// once per rendered frame (see its top). This matters because the per-event clamp above only
+// bounds any ONE event's contribution; it does nothing about several already-clamped events
+// queuing up and all firing back-to-back between two animation frames (exactly what a main-thread
+// stall produces: the backlog drains as a burst of individual events once the thread is free
+// again, each one legitimately sized but arriving many-at-once). Applying each straight to
+// yaw/pitch as it arrived let that burst sum to a huge total rotation within a single frame even
+// though no individual event ever exceeded MAX_MOUSE_DELTA_PX -- which is exactly the "sprint into
+// a wall while turning" repro: the extra collision-resolution work that frame is enough of a stall
+// to produce such a burst. Draining the accumulator once per frame, with its own total clamp,
+// bounds the whole frame's rotation the same way the per-event clamp was meant to, regardless of
+// how many events contributed to it.
+let pendingDX = 0, pendingDY = 0;
 const MOVE_SPEED = 6.0;
 const DEFAULT_SPRINT_MULT = 1.6; // fallback; each weapon sets its own sprintMult (see weapons.js)
 let started = false;
@@ -502,6 +515,10 @@ document.addEventListener("pointerlockchange", () => {
   if (isLocked()) {
     justLocked = true; // see MAX_MOUSE_DELTA_PX's comment -- discard this acquisition's first sample
   } else {
+    // Drop anything accumulated but not yet drained by tick() -- otherwise it would survive the
+    // unlock and get applied as a sudden rotation on the next lock's first processed frame.
+    pendingDX = 0;
+    pendingDY = 0;
     mouseHeld = false;
     // tick() keeps running (and re-deriving `aiming`) even while unlocked, so the held
     // flag itself has to be cleared here too, or re-locking would resume ADS on its own.
@@ -554,6 +571,8 @@ function leaveGame({ keepLoadout = false } = {}) {
 
   yaw = -Math.PI / 2;
   pitch = 0;
+  pendingDX = 0;
+  pendingDY = 0;
   teleportLocalPlayer([0, EYE_HEIGHT, 8]);
 
   for (const id of ["hud", "trainingHud", "healthPanel"]) document.getElementById(id).hidden = true;
@@ -580,17 +599,10 @@ document.addEventListener("mousemove", (e) => {
     justLocked = false;
     return;
   }
-  // Mouse sensitivity scales down with the current (possibly mid-zoom)
-  // FOV, so the same physical mouse movement always turns the camera by
-  // the same on-screen angle regardless of zoom level -- without this,
-  // the sniper's scope would feel wildly twitchy at 4-5x zoom.
-  const sensScale = camera.fov / BASE_FOV;
-  const dx = Math.max(-MAX_MOUSE_DELTA_PX, Math.min(MAX_MOUSE_DELTA_PX, e.movementX));
-  const dy = Math.max(-MAX_MOUSE_DELTA_PX, Math.min(MAX_MOUSE_DELTA_PX, e.movementY));
-  yaw += dx * MOUSE_SENSITIVITY * sensScale;
-  pitch -= dy * MOUSE_SENSITIVITY * sensScale;
-  const limit = Math.PI / 2 - 0.01;
-  pitch = Math.max(-limit, Math.min(limit, pitch));
+  // Only accumulate here -- tick() applies this to yaw/pitch (with its own per-frame clamp) once
+  // per rendered frame. See pendingDX's declaration for why a per-event clamp alone isn't enough.
+  pendingDX += Math.max(-MAX_MOUSE_DELTA_PX, Math.min(MAX_MOUSE_DELTA_PX, e.movementX));
+  pendingDY += Math.max(-MAX_MOUSE_DELTA_PX, Math.min(MAX_MOUSE_DELTA_PX, e.movementY));
 });
 
 // Reused instead of allocating a fresh Vector3 on every call -- getForward() runs every single
@@ -881,6 +893,12 @@ function triggerLocalDeath() {
 
 function clearLocalDeath(pos) {
   isDead = false;
+  // tick()'s mouse-drain block (see pendingDX's declaration) is itself gated on !isDead, so any
+  // mouse movement made while dead (still pointer-locked, just not controlling the view) kept
+  // accumulating instead of being drained -- without this it would all land as one huge rotation
+  // on this first frame back, the exact bug this file's mouse handling is otherwise built to avoid.
+  pendingDX = 0;
+  pendingDY = 0;
   setDeathOverlay(false);
   if (pos) teleportLocalPlayer(pos);
   verticalVelocity = 0;
@@ -976,6 +994,19 @@ if (new URLSearchParams(location.search).has("perf")) {
   renderer.info.autoReset = false;
 }
 
+// Opt-in diagnostic hook (?mousediag) for tracking down sudden-camera-snap bugs: exposes the live
+// yaw/pitch and this frame's drained mouse delta on window, and warns to the console whenever one
+// frame's drained rotation exceeds a sane bound -- the exact signature of the "drawn to the
+// skybox" reports (a single frame where yaw/pitch jumps far more than one frame of real mouse
+// input ever should). Automated/console-driven, same reasoning as the ?perf hook's window.__diag:
+// exact numbers beat eyeballing a screenshot for this.
+const MOUSE_DIAG = new URLSearchParams(location.search).has("mousediag");
+let mouseDiag = null;
+if (MOUSE_DIAG) {
+  mouseDiag = { yaw, pitch, lastFrameDX: 0, lastFrameDY: 0, maxFrameRotRad: 0 };
+  window.__mouseDiag = mouseDiag;
+}
+
 function tick(now) {
   const dt = Math.min((now - lastTime) / 1000, 0.1);
   lastTime = now;
@@ -1037,6 +1068,40 @@ function tick(now) {
   let moving = false;
   let sprinting = false;
   if (isLocked() && !isDead) {
+    // Drain this frame's accumulated mouse input (see pendingDX's declaration) exactly once, with
+    // its own total clamp -- bounds the whole frame's rotation regardless of how many individual
+    // (already per-event-clamped) mousemove events contributed to it.
+    if (pendingDX !== 0 || pendingDY !== 0) {
+      const frameDX = Math.max(-MAX_MOUSE_DELTA_PX, Math.min(MAX_MOUSE_DELTA_PX, pendingDX));
+      const frameDY = Math.max(-MAX_MOUSE_DELTA_PX, Math.min(MAX_MOUSE_DELTA_PX, pendingDY));
+      // Mouse sensitivity scales down with the current (possibly mid-zoom) FOV, so the same
+      // physical mouse movement always turns the camera by the same on-screen angle regardless of
+      // zoom level -- without this, the sniper's scope would feel wildly twitchy at 4-5x zoom.
+      const sensScale = camera.fov / BASE_FOV;
+      const yawDelta = frameDX * MOUSE_SENSITIVITY * sensScale;
+      const pitchDelta = frameDY * MOUSE_SENSITIVITY * sensScale;
+      yaw += yawDelta;
+      pitch -= pitchDelta;
+      const limit = Math.PI / 2 - 0.01;
+      pitch = Math.max(-limit, Math.min(limit, pitch));
+      if (mouseDiag) {
+        mouseDiag.yaw = yaw;
+        mouseDiag.pitch = pitch;
+        mouseDiag.lastFrameDX = pendingDX; // pre-clamp total, so a would-have-been spike still shows
+        mouseDiag.lastFrameDY = pendingDY;
+        const rot = Math.hypot(yawDelta, pitchDelta);
+        if (rot > mouseDiag.maxFrameRotRad) mouseDiag.maxFrameRotRad = rot;
+        // A quarter-turn or more applied within one single drained frame is already far beyond any
+        // real mouse flick -- exactly the signature a coalesced-event-burst snap would leave.
+        if (rot > Math.PI / 2) {
+          console.warn(`[mousediag] large single-frame rotation: ${(rot * 180 / Math.PI).toFixed(1)}deg ` +
+            `(raw pending px before frame-clamp: ${pendingDX.toFixed(0)}, ${pendingDY.toFixed(0)})`);
+        }
+      }
+      pendingDX = 0;
+      pendingDY = 0;
+    }
+
     const forward = getForward();
 
     if (climbing) {

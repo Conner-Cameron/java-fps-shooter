@@ -80,6 +80,16 @@ export function initMenus({ onLoadoutChosen, onStartPvp, onStartTraining, onResu
     pendingMode = "pvp";
     showScreen("loadout");
   });
+  // Domination gets its own home-screen button (rather than making players find the Deathmatch/
+  // Domination toggle one screen deeper) -- it just pre-selects that toggle before continuing down
+  // the same loadout -> pvpSetup flow as the Deathmatch button above.
+  document.getElementById("dominationModeBtn").addEventListener("click", () => {
+    pendingMode = "pvp";
+    const dominationRadio = document.querySelector('input[name="pvpGameMode"][value="domination"]');
+    dominationRadio.checked = true;
+    dominationRadio.dispatchEvent(new Event("change"));
+    showScreen("loadout");
+  });
   document.getElementById("trainingModeBtn").addEventListener("click", () => {
     pendingMode = "training";
     showScreen("loadout");
