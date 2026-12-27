@@ -19,7 +19,7 @@
 </head>
 <body>
 <pre id="results"></pre>
-<iframe id="game" src="/"></iframe>
+<iframe id="game" src="/?perf"></iframe>
 <script>
 (async function () { try {
   const out = document.getElementById("results");
@@ -59,6 +59,16 @@
   const key = (type, code) => win.dispatchEvent(new win.KeyboardEvent(type, { code, bubbles: true }));
   const mouse = (type, button) => canvas.dispatchEvent(new win.MouseEvent(type, { button, bubbles: true }));
   const wheel = () => canvas.dispatchEvent(new win.WheelEvent("wheel", { deltaY: 100, bubbles: true, cancelable: true }));
+  // Holds a movement key until `done()` reads true off the real camera position (needs the game
+  // iframe loaded with ?perf -- see its src below -- which exposes window.__diag.camera), or
+  // maxMs elapses as a safety net. Position-driven navigation survives map geometry changes that
+  // break a fixed-duration key-hold's distance assumptions.
+  const walkUntil = async (code, done, maxMs) => {
+    key("keydown", code);
+    const start = performance.now();
+    while (performance.now() - start < maxMs && !done(win.__diag.camera.position)) await wait(50);
+    key("keyup", code);
+  };
 
   // ---------------- asset pipeline ----------------
   const manifest = await (await fetch("/assets/manifest.json")).json();
@@ -163,12 +173,16 @@
   wheel(); await wait(150);
 
   // ---------------- climbing a short tower ----------------
-  // The sprint+jump bursts above left the player roughly at (0, -5.5), stopped at the center
-  // wall's south face. Short tower A sits at x[-13,-11], z[-7,-5] -- west from there (already
-  // within reach in z) and Space climbs it (no normal jump could reach a box this tall).
+  // Short tower A sits at x[-13,-11], z[-7,-5] (map.json). The sprint+jump bursts above leave the
+  // player somewhere down the mid-corridor (x near 0, z around -11/-12, walled at x=+-1.15 for
+  // z in [-2.5,-11.8]) -- position-driven, not a fixed-duration guess, since a fixed guess here
+  // has gone stale before when map geometry shifted (see git history): clear the corridor south,
+  // strafe west into open ground, then come back north into the tower's own z band.
   check("climb: starts with a full magazine (24)", text("#ammoCount") === "24", text("#ammoCount"));
-  key("keydown", "KeyA"); await wait(1900); key("keyup", "KeyA");
-  await wait(100);
+  await walkUntil("KeyS", (p) => p.z > -1, 8000); // back out of the dead-end corridor, north of its walls
+  await walkUntil("KeyA", (p) => p.x <= -12, 8000); // west, toward the tower's own x-center (-12)
+  await walkUntil("KeyW", (p) => p.z <= -5.5, 5000); // south into the tower's z band [-7,-5], with margin
+  await wait(200);
   key("keydown", "Space"); await wait(60); key("keyup", "Space");
   await wait(100);
   mouse("mousedown", 0); mouse("mouseup", 0);
