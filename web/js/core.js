@@ -39,6 +39,46 @@ export const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xb8d4dc);
 scene.fog = new THREE.Fog(0xb8d4dc, 20, 95);
 
+// ================================================================
+// Environment map: a cheap procedural sky-gradient IBL probe (not a photo HDRI) so every
+// MeshStandardMaterial in the scene -- walls, rocks, glass, the control-point pylons -- picks up a
+// plausible reflection/ambient tint of the sky instead of relying on flat ambient + hemisphere
+// light alone. Built once from a tiny canvas gradient (same colors as the sky dome in world.js,
+// which reads SKY_TOP/SKY_BOTTOM below), not from rendering the real scene, so there's no
+// per-frame or even per-map-load cost beyond this one-time PMREM compute at startup. Most surfaces
+// here are rough (roughness ~1), so the visible effect is subtle, correct-feeling ambient color/
+// darkening by orientation rather than a mirror-like shine; low-roughness materials (the glass
+// panes, the faceted zone pylons) show a real soft reflection.
+export const SKY_TOP = 0x4d76b3;
+export const SKY_BOTTOM = 0xb8d4dc;
+
+function buildSkyEnvironment() {
+  const canvas = document.createElement("canvas");
+  canvas.width = 4;
+  canvas.height = 128;
+  const ctx = canvas.getContext("2d");
+  const top = new THREE.Color(SKY_TOP);
+  const bottom = new THREE.Color(SKY_BOTTOM);
+  const grad = ctx.createLinearGradient(0, 0, 0, canvas.height);
+  grad.addColorStop(0, "#" + top.getHexString());
+  grad.addColorStop(0.45, "#" + bottom.getHexString());
+  // Lower hemisphere (what a window or pylon mostly reflects back at head height) settles toward a
+  // muted olive bounce-light tone instead of mirroring the bright sky underneath the player's own
+  // feet -- matches the hemisphere light's ground color below.
+  grad.addColorStop(1, "#4a4638");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.mapping = THREE.EquirectangularReflectionMapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envRT = pmrem.fromEquirectangular(tex);
+  tex.dispose();
+  pmrem.dispose();
+  return envRT.texture;
+}
+scene.environment = buildSkyEnvironment();
+
 export const BASE_FOV = 70;
 export const camera = new THREE.PerspectiveCamera(BASE_FOV, window.innerWidth / window.innerHeight, 0.1, 200);
 camera.position.set(0, 1.7, 8);
@@ -47,7 +87,7 @@ scene.add(camera); // needed so the view-model gun (parented to the camera below
 scene.add(new THREE.AmbientLight(0xffffff, 0.9));
 // Sky-to-ground fill: the photo PBR surfaces (see pbr.js) rely on bounce light to read as lit, not as black.
 scene.add(new THREE.HemisphereLight(0xdfe9f5, 0x5a5444, 1.3));
-const sun = new THREE.DirectionalLight(0xffffff, 1.1);
+export const sun = new THREE.DirectionalLight(0xffffff, 1.1);
 sun.position.set(10, 20, 10);
 // Every map's ground is centered on the origin (see map.json / web/maps/*.json), so the default
 // shadow target (0,0,0) already covers it -- the frustum below just has to be wide enough to hold it.
