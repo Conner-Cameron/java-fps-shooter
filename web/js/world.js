@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
-import { scene } from "./core.js";
+import { scene, sun, SKY_TOP, SKY_BOTTOM } from "./core.js";
 import { tiledClone } from "./textures.js";
 import { pbrMaterial, boxUVs, copyUv1, leafMaterial } from "./pbr.js";
 
@@ -104,10 +104,13 @@ function addSkyDome() {
   const geo = new THREE.SphereGeometry(300, 24, 16);
   const mat = new THREE.ShaderMaterial({
     uniforms: {
-      topColor: { value: new THREE.Color(0x4d76b3) },
-      bottomColor: { value: new THREE.Color(0xb8d4dc) },
+      topColor: { value: new THREE.Color(SKY_TOP) },
+      bottomColor: { value: new THREE.Color(SKY_BOTTOM) },
       offset: { value: 20 },
-      exponent: { value: 0.6 }
+      exponent: { value: 0.6 },
+      // Matches core.js's directional "sun" light's fixed position -- a static direction is fine
+      // here since that light never moves.
+      sunDirection: { value: sun.position.clone().normalize() }
     },
     vertexShader: `
       varying vec3 vWorldPosition;
@@ -122,10 +125,19 @@ function addSkyDome() {
       uniform vec3 bottomColor;
       uniform float offset;
       uniform float exponent;
+      uniform vec3 sunDirection;
       varying vec3 vWorldPosition;
       void main() {
-        float h = normalize(vWorldPosition + vec3(0.0, offset, 0.0)).y;
-        gl_FragColor = vec4(mix(bottomColor, topColor, max(pow(max(h, 0.0), exponent), 0.0)), 1.0);
+        vec3 dir = normalize(vWorldPosition + vec3(0.0, offset, 0.0));
+        vec3 skyColor = mix(bottomColor, topColor, max(pow(max(dir.y, 0.0), exponent), 0.0));
+        // Sun glow: a tight bright core plus a soft wider halo around the light's direction, so the
+        // sky reads as lit by something instead of a flat gradient with nothing in it. Cheap --
+        // one dot product and two pow()s per sky-dome fragment, and the dome is only ever a few
+        // thousand pixels of screen space, mostly skipped where terrain/buildings cover it.
+        float sunAmount = max(dot(dir, sunDirection), 0.0);
+        vec3 glow = vec3(1.0, 0.96, 0.82) * pow(sunAmount, 700.0) * 2.2;
+        glow += vec3(1.0, 0.9, 0.68) * pow(sunAmount, 10.0) * 0.3;
+        gl_FragColor = vec4(skyColor + glow, 1.0);
       }
     `,
     side: THREE.BackSide,
@@ -144,6 +156,91 @@ function addGround(box) {
   mesh.position.set(...box.c);
   worldRoot.add(mesh);
   registerSolid(mesh);
+}
+
+// ---- Grass tufts: a scatter of small cutout cards standing on the ground, so flat-on-approach
+// terrain (the photo grass texture, tiled, is still a flat plane under the player's feet) reads
+// with some actual height/detail instead of just a textured floor. Purely decorative, like the
+// tree canopy cards above -- not registered in collidables/solidBoxes/bulletBlockers, so this never
+// touches standing height or bullet raycasts, and doesn't cast/receive shadows (same "small
+// decorative object" opt-out as tree trunks/rocks -- see addTree/addRock).
+let grassBladeTex = null;
+function grassBladeTexture() {
+  if (!grassBladeTex) {
+    // Drawn, not photographed: a tiny canvas with 3 tapered blade shapes. The canvas's own alpha
+    // channel (opaque blade, transparent background) doubles as the cutout mask, so this needs only
+    // one texture where the photo leaf cards (JPEGs, no alpha channel) needed a separate opacity map.
+    const size = 64;
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    const grad = ctx.createLinearGradient(0, size, 0, 0);
+    grad.addColorStop(0, "#4c6a2c");
+    grad.addColorStop(1, "#9ec25c");
+    ctx.fillStyle = grad;
+    for (let i = 0; i < 3; i++) {
+      const bx = 12 + i * 16;
+      const lean = (i - 1) * 9;
+      ctx.beginPath();
+      ctx.moveTo(bx - 5, size);
+      ctx.quadraticCurveTo(bx + lean, size * 0.4, bx + lean * 0.6, 1);
+      ctx.quadraticCurveTo(bx + lean + 6, size * 0.4, bx + 6, size);
+      ctx.closePath();
+      ctx.fill();
+    }
+    grassBladeTex = new THREE.CanvasTexture(canvas);
+    grassBladeTex.colorSpace = THREE.SRGBColorSpace;
+  }
+  return grassBladeTex;
+}
+
+let grassMat = null;
+function grassMaterial() {
+  if (!grassMat) {
+    grassMat = new THREE.MeshStandardMaterial({
+      map: grassBladeTexture(), transparent: true, alphaTest: 0.4, side: THREE.DoubleSide,
+      roughness: 0.85, metalness: 0
+    });
+  }
+  return grassMat;
+}
+
+const grassBladeGeo = (() => {
+  const geo = new THREE.PlaneGeometry(0.4, 0.5);
+  geo.translate(0, 0.25, 0); // pivot at the base so instances plant into the ground, not through it
+  return geo;
+})();
+
+// 420 tufts across the whole 60x60 arena ground is a sparse scatter, not full coverage -- enough to
+// break up the flat tiled-photo look near walkways without adding a meaningfully expensive amount
+// of alpha-tested overdraw (one InstancedMesh, one draw call, same technique as the tree canopies).
+const GRASS_TUFT_COUNT = 420;
+
+function addGrassTufts(box) {
+  const [cx, , cz] = box.c;
+  const [sx, , sz] = box.s;
+  const halfX = sx / 2 - 1; // stay a little clear of the arena's outer edge
+  const halfZ = sz / 2 - 1;
+  const rnd = seeded(20260501); // fixed seed -- same scatter on every load, like the tree canopies
+  const tufts = new THREE.InstancedMesh(grassBladeGeo, grassMaterial(), GRASS_TUFT_COUNT);
+  const dummy = new THREE.Object3D();
+  const shade = new THREE.Color();
+  for (let i = 0; i < GRASS_TUFT_COUNT; i++) {
+    dummy.position.set(cx + (rnd() * 2 - 1) * halfX, box.c[1] + box.s[1] / 2, cz + (rnd() * 2 - 1) * halfZ);
+    dummy.rotation.set(0, rnd() * Math.PI * 2, 0);
+    const s = 0.8 + rnd() * 0.8;
+    dummy.scale.set(s, s * (0.85 + rnd() * 0.4), s);
+    dummy.updateMatrix();
+    tufts.setMatrixAt(i, dummy.matrix);
+    shade.setHSL(0.27 + rnd() * 0.05, 0.4 + rnd() * 0.25, 0.32 + rnd() * 0.15);
+    tufts.setColorAt(i, shade);
+  }
+  tufts.instanceMatrix.needsUpdate = true;
+  tufts.instanceColor.needsUpdate = true;
+  tufts.castShadow = false;
+  tufts.receiveShadow = false;
+  worldRoot.add(tufts);
 }
 
 // ---- Distant mountain ring -- breaks the "floating in a void" look ----
@@ -451,10 +548,20 @@ export function buildWorld(MAP) {
   MAP.boxes.forEach((b) => {
     if (b.kind === "ground") {
       addGround(b);
+      addGrassTufts(b);
     } else if (b.glass) {
+      // Real glass isn't a flat tinted color -- it's mostly what it reflects. Low roughness +
+      // a touch of metalness picks up the sky environment map (see core.js) as a soft reflection
+      // and gives the pane a believable Fresnel brightening at grazing viewing angles, instead of
+      // the old uniform-opacity cyan box. Still cheap: no transmission/refraction (which would cost
+      // an extra background render pass per pane), just the same lit-material shader every other
+      // PBR surface here already pays for.
       const glass = new THREE.Mesh(
         new THREE.BoxGeometry(...b.s),
-        new THREE.MeshLambertMaterial({ color: 0x8fd0e6, transparent: true, opacity: 0.28 })
+        new THREE.MeshStandardMaterial({
+          color: 0x8fd0e6, transparent: true, opacity: 0.3,
+          roughness: 0.08, metalness: 0.2, envMapIntensity: 1.6
+        })
       );
       glass.position.set(...b.c);
       worldRoot.add(glass);
