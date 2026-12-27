@@ -226,6 +226,9 @@ public class GameServer {
         // Domination (optional -- see loadMapFile): empty/null on maps that don't define a "domination" section.
         final List<ControlPointDef> controlPoints = new ArrayList<>();
         SpawnRegion teamSpawnA, teamSpawnB;
+        // Half-extent of this map's ground plane (from its "kind":"ground" box), used to size the
+        // out-of-bounds kill plane and the FFA fallback spawn region per-map instead of Arena-shaped.
+        double groundHalfX = 30, groundHalfZ = 30;
 
         MapGeo(String id, String name, String blurb) {
             this.id = id;
@@ -252,6 +255,10 @@ public class GameServer {
             double[] s = toDoubleArray((List<Object>) b.get("s"));
             boolean bullets = !Boolean.FALSE.equals(b.get("bullets"));
             geo.solids.add(new Solid(c[0], c[1], c[2], s[0], s[1], s[2], bullets, true));
+            if ("ground".equals(b.get("kind"))) {
+                geo.groundHalfX = s[0] / 2;
+                geo.groundHalfZ = s[2] / 2;
+            }
             if (b.get("climb") instanceof Number) {
                 geo.climbables.add(new Climbable(c[0], c[1], c[2], s[0], s[1], s[2], ((Number) b.get("climb")).longValue()));
             }
@@ -1176,7 +1183,11 @@ public class GameServer {
                 if (spawn != null) return spawn;
             }
         }
-        double[] spawn = randomSpawnInRegion(room, excludeSelf, -17, 17, -28, -2);
+        // Map-relative fallback (inset a bit from the ground edge so most samples land clear of
+        // perimeter walls/trees without needing extra spawnBlocked retries): not Arena-specific.
+        double xHalf = Math.max(1, room.map.groundHalfX - 3);
+        double zHalf = Math.max(1, room.map.groundHalfZ - 3);
+        double[] spawn = randomSpawnInRegion(room, excludeSelf, -xHalf, xHalf, -zHalf, zHalf);
         return spawn != null ? spawn : new double[]{0, 1.7, 8}; // open ground
     }
 
@@ -1635,7 +1646,7 @@ public class GameServer {
     private static final double MAX_VERT_SPEED = 30.0; // a fall from the roof tops out around 22
     private static final double HORIZ_BUDGET_CAP = MAX_HORIZ_SPEED + 1.0;
     private static final double VERT_BUDGET_CAP = MAX_VERT_SPEED + 2.0;
-    private static final double WORLD_HALF = 31.0; // ground is 60x60 (edge at 30)
+    private static final double WORLD_BOUNDS_MARGIN = 1.0; // past the ground edge, per map
     private static final double WORLD_MIN_Y = -3.0, WORLD_MAX_Y = 25.0; // eye height
     private static final double EYE_HEIGHT = 1.7;
     private static final double SYNC_RADIUS = 3.0;
@@ -1643,7 +1654,9 @@ public class GameServer {
     /** Returns null if the move is plausible, otherwise a short reason. */
     private static String validateMove(Player p, double[] to, long nowNanos) {
         for (double v : to) if (Double.isNaN(v) || Double.isInfinite(v)) return "invalid";
-        if (Math.abs(to[0]) > WORLD_HALF || Math.abs(to[2]) > WORLD_HALF || to[1] < WORLD_MIN_Y || to[1] > WORLD_MAX_Y) {
+        double xHalf = p.room.map.groundHalfX + WORLD_BOUNDS_MARGIN;
+        double zHalf = p.room.map.groundHalfZ + WORLD_BOUNDS_MARGIN;
+        if (Math.abs(to[0]) > xHalf || Math.abs(to[2]) > zHalf || to[1] < WORLD_MIN_Y || to[1] > WORLD_MAX_Y) {
             return "bounds";
         }
 

@@ -408,7 +408,9 @@ public final class SelfTest implements Game.ScriptHook {
         wait(20);
         shot("01_mode_select");
         int w = 1280, h = 720;
-        click(g, w / 2.0, mode.equals("pvp") ? h / 2.0 - 12 : h / 2.0 + 78);
+        // MODE screen button centers (see Menus.java's case MODE): PvP at h/2-32, Domination at
+        // h/2+58, Aim Training at h/2+148 -- must not land on a neighboring button's rect.
+        click(g, w / 2.0, mode.equals("pvp") ? h / 2.0 - 32 : h / 2.0 + 148);
         wait(3);
         verify("mode click opens the loadout screen", () -> game().menus().screen() == Menus.Screen.LOADOUT, null);
         wait(25);
@@ -542,7 +544,7 @@ public final class SelfTest implements Game.ScriptHook {
                         && game().weapons().current == 1 && game().weapons().ammo[1] == 24 && game().practice().targets().isEmpty(), null);
         wait(3);
         shot("10_after_leave");
-        click(null, 640, 438);
+        click(null, 640, 508); // Aim Training button center (h/2+148, see menuFlowToLoadout)
         wait(3);
         pickCard(null, 0, Menus.Screen.TRAINING_SETUP);
         click(null, 640, 391);
