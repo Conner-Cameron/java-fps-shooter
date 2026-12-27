@@ -209,12 +209,20 @@ function findOverlappingBox(x, feetY, z) {
   return null;
 }
 
+// A genuine "slide off the side of a block" push is never more than the box's own half-width/depth
+// plus a hair -- a handful of meters at most for anything this game places. Any computed push
+// farther than this means the matched box was never a real wall to slide off in the first place
+// (ground is kept out of solidBoxes entirely -- see registerSolid's comment -- but this is a second,
+// independent guard against any other oversized box doing the same thing): treat it as "no safe push
+// found" so the caller's bounded lastSafeX/Y/Z snap-back runs instead of teleporting the player
+// across the map.
+const MAX_PUSH_DISTANCE = 5;
+
 export function pushOutOfSolids(x, feetY, z) {
   let px = x, pz = z, moved = false;
   for (let pass = 0; pass < 3; pass++) {
     const b = findOverlappingBox(px, feetY, pz);
     if (!b) break;
-    moved = true;
     const r = PLAYER_RADIUS + 0.002;
     const options = [
       { x: b.min.x - r, z: pz }, { x: b.max.x + r, z: pz },
@@ -225,6 +233,8 @@ export function pushOutOfSolids(x, feetY, z) {
       const d = Math.hypot(o.x - px, o.z - pz);
       if (d < bestD) { bestD = d; best = o; }
     }
+    if (bestD > MAX_PUSH_DISTANCE) return null;
+    moved = true;
     px = best.x;
     pz = best.z;
   }

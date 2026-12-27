@@ -194,6 +194,25 @@
   check("climb: shooting resumes once the climb finishes (23)", text("#ammoCount") === "23", text("#ammoCount"));
   check("climb: no exceptions climbing the tower", errors.length === 0, errors.join(" | "));
 
+  // ---------------- clipping: embedding in a solid near ground never teleports across the map ----
+  // Regression test for a real bug: feet dipping even a few cm below y=0 (a ground-raycast seam/gap,
+  // or any brief fall not yet caught by the next frame's snap -- more likely while sprinting fast
+  // near a wall/ramp/structure) used to make the player's bounding box also overlap the ground's own
+  // ~60-unit-wide Box3. pushOutOfSolids only pushes sideways (see its own comment), so "sideways out
+  // of a box 30 units wide in every direction" threw the player clear across the map -- reported as
+  // "sprinting near any object resets the view". Fixed by keeping the ground out of solidBoxes
+  // entirely (see world.js's registerSolid) plus a MAX_PUSH_DISTANCE sanity bound in pushOutOfSolids
+  // itself. Not easy to trigger for real headless (needs an actual ground-raycast miss), so this
+  // reproduces the embedment directly via __diag: warp into the rock at (-4,0.55,-2) with feet
+  // (y=1.3 -> feetY=-0.4) below ground, which used to resolve against the ground box, not the rock.
+  win.__diag.camera.position.set(-4, 1.3, -2);
+  await wait(150);
+  {
+    const p = win.__diag.camera.position;
+    check("clipping: embedding near ground doesn't teleport across the map",
+      Math.abs(p.x) < 10 && Math.abs(p.z) < 10, JSON.stringify({ x: p.x, y: p.y, z: p.z }));
+  }
+
   // ---------------- PvP flow (real server) ----------------
   const pvpFrame = document.createElement("iframe");
   pvpFrame.src = "/";

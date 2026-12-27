@@ -71,13 +71,15 @@ public final class World {
         final float[] min = new float[3];
         final float[] max = new float[3];
         final boolean blocksBullets;
+        final boolean isGround;
 
-        Solid(float[] c, float[] s, boolean blocksBullets) {
+        Solid(float[] c, float[] s, boolean blocksBullets, boolean isGround) {
             for (int i = 0; i < 3; i++) {
                 min[i] = c[i] - s[i] / 2f;
                 max[i] = c[i] + s[i] / 2f;
             }
             this.blocksBullets = blocksBullets;
+            this.isGround = isGround;
         }
     }
 
@@ -141,7 +143,7 @@ public final class World {
         ShapeMesh rock = own(Shapes.rock());
 
         for (MapData.Box b : map.boxes) {
-            solids.add(new Solid(b.center, b.size, b.blocksBullets));
+            solids.add(new Solid(b.center, b.size, b.blocksBullets, b.ground));
             Matrix4f m = new Matrix4f().translate(b.center[0], b.center[1], b.center[2]).scale(b.size[0], b.size[1], b.size[2]);
             if (b.ground) {
                 // One grass tile every ~6 units, matching the web client (its UVs are baked into the cube).
@@ -171,13 +173,13 @@ public final class World {
             opaque.add(new Prop(trunk, new Matrix4f().translate(x, 0.8f, z).scale(1f, 1.6f, 1f), tex.bark, WHITE, 1f, 2f, 1f));
             ShapeMesh crown = own(Shapes.leafCanopy(treeSeed(x, z), CANOPY_CARDS, 1f));
             opaque.add(new Prop(crown, new Matrix4f().translate(x, CANOPY_CENTER_Y, z), tex.leaf, LEAF_TINT, 1f, 1f, 1f, LEAF_CUTOUT));
-            bulletOnly.add(new Solid(new float[]{x, 1.8f, z}, new float[]{1.6f, 3.6f, 1.6f}, true));
+            bulletOnly.add(new Solid(new float[]{x, 1.8f, z}, new float[]{1.6f, 3.6f, 1.6f}, true, false));
         }
         for (float[] r : map.rocks) {
             float x = r[0], z = r[1], s = r[2];
             Matrix4f m = new Matrix4f().translate(x, 0.3f * s, z).rotateXYZ(s * 1.3f, s * 2.1f, 0f).scale(1.2f * s);
             opaque.add(new Prop(rock, m, tex.rock, new float[]{0.541f, 0.541f, 0.525f}, 1f, 1f, 1f));
-            bulletOnly.add(new Solid(new float[]{x, 0.3f * s, z}, new float[]{1.2f * s, 1.2f * s, 1.2f * s}, true));
+            bulletOnly.add(new Solid(new float[]{x, 0.3f * s, z}, new float[]{1.2f * s, 1.2f * s, 1.2f * s}, true, false));
         }
 
         // Portals: a glowing floor pad plus an energy column, built from the same uniform-radius
@@ -375,6 +377,15 @@ public final class World {
     }
 
     /** Does a standing player at (x, feetY, z) overlap any wall/floor/ramp? */
+    // A genuine "slide off the side of a block" push is never more than the box's own half-width/
+    // depth plus a hair -- a handful of meters at most for anything this game places. Any computed
+    // push farther than this means the matched box was never a real wall to slide off in the first
+    // place (the ground is already excluded from overlappingSolid's matches -- see its own comment --
+    // but this is a second, independent guard against any other oversized box doing the same thing):
+    // treat it as "no safe push found" so the caller's bounded last-safe-position snap-back runs
+    // instead of teleporting the player across the map.
+    private static final float MAX_PUSH_DISTANCE = 5f;
+
     /**
      * If the standing body at (x, feetY, z) overlaps a solid box (say, it dropped past the side of a
      * block it walked off), returns the nearest horizontally clear spot -- the smallest push out of
@@ -387,7 +398,6 @@ public final class World {
         for (int pass = 0; pass < 3; pass++) {
             Solid hit = overlappingSolid(px, feetY, pz);
             if (hit == null) break;
-            moved = true;
             float r = PLAYER_RADIUS + 0.002f;
             float[][] options = {
                 {hit.min[0] - r, pz}, {hit.max[0] + r, pz},
@@ -399,17 +409,25 @@ public final class World {
                 float d = (float) Math.hypot(o[0] - px, o[1] - pz);
                 if (d < bestD) { bestD = d; best = o; }
             }
+            if (bestD > MAX_PUSH_DISTANCE) return null;
+            moved = true;
             px = best[0];
             pz = best[1];
         }
         return moved ? new float[]{px, pz} : null;
     }
 
+    // Skips ground boxes (isGround): a flat ~60-unit-wide slab is never a real wall to slide off of,
+    // and under normal footing STAND_CLEARANCE already keeps a player standing on it from registering
+    // as "overlapping" it anyway -- see the Solid.isGround field's call site for the real bug this
+    // avoids (feet dipping a few cm below y=0 near a wall/ramp used to match the ground here instead,
+    // and pushOutOfSolids would then push sideways out of a box 30 units wide in every direction).
     private Solid overlappingSolid(float x, float feetY, float z) {
         float headY = feetY + PLAYER_HEIGHT;
         float minX = x - PLAYER_RADIUS, maxX = x + PLAYER_RADIUS;
         float minY = feetY + STAND_CLEARANCE, minZ = z - PLAYER_RADIUS, maxZ = z + PLAYER_RADIUS;
         for (Solid s : solids) {
+            if (s.isGround) continue;
             if (maxX < s.min[0] || minX > s.max[0]) continue;
             if (headY < s.min[1] || minY > s.max[1]) continue;
             if (maxZ < s.min[2] || minZ > s.max[2]) continue;

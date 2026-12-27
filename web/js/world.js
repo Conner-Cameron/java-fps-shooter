@@ -34,9 +34,21 @@ scene.add(worldRoot);
 // unobstructed line of fire down through it. Moving objects (practice
 // targets) deliberately don't go through this -- their Box3 would need
 // recomputing every frame.
-function registerSolid(mesh, blocksBullets = true) {
+//
+// `addToSolidBoxes` defaults to true but is false for the ground plane (see addGround): under
+// normal footing collidesAt()'s STAND_CLEARANCE already keeps the ground from ever registering as
+// "colliding" with the player standing on it, but if feet ever dip even a few cm below y=0 for any
+// reason (a ground-raycast seam/gap, a brief fall before the next frame's snap catches up -- exactly
+// the kind of edge case more likely while sprinting fast near a wall/ramp/structure), the ground's
+// giant ~60-unit-wide Box3 would then match as "the overlapping solid". pushOutOfSolids only knows
+// how to push sideways (see its own comment) -- sideways out of a box that's 30 units from center in
+// every direction throws the player clear across the map, which is exactly the "sprinting near an
+// object suddenly resets the view" bug this was. Leaving the ground out of solidBoxes entirely means
+// that failure mode can't happen: a real embedment in actual wall/structure geometry still resolves
+// normally, and anything else falls through to the existing, bounded lastSafeX/Y/Z snap-back instead.
+function registerSolid(mesh, blocksBullets = true, addToSolidBoxes = true) {
   collidables.push(mesh);
-  solidBoxes.push(new THREE.Box3().setFromObject(mesh));
+  if (addToSolidBoxes) solidBoxes.push(new THREE.Box3().setFromObject(mesh));
   if (blocksBullets) bulletBlockers.push(mesh);
   return mesh;
 }
@@ -155,7 +167,7 @@ function addGround(box) {
   const mesh = new THREE.Mesh(geo, mat);
   mesh.position.set(...box.c);
   worldRoot.add(mesh);
-  registerSolid(mesh);
+  registerSolid(mesh, true, false); // not in solidBoxes -- see registerSolid's comment
 }
 
 // ---- Grass tufts: a scatter of small cutout cards standing on the ground, so flat-on-approach
